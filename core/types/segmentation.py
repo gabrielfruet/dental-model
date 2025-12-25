@@ -113,8 +113,10 @@ class SegmentationInput(SingleInput[TorchImage, TorchSegmentationMask]):
 class SegmentationBatchedInput(
     BatchInput[BatchedTorchImage, BatchedTorchSegmentationMask]
 ):
+    input: BatchedTorchImage
+    target: BatchedTorchSegmentationMask
+
     def to(self, device: torch.device) -> SegmentationBatchedInput:
         return SegmentationBatchedInput(
-            input=self.input.to(device),
-            target=self.target.to(device) if self.target is not None else None,
+            input=self.input.to(device), target=self.target.to(device)
         )

@@ -8,14 +8,12 @@ import numpy as np
 import numpy.typing as npt
 import torch
 
+from core.types.image import BatchedTorchImage, NumpyImage, TorchImage
 from core.types.segmentation import (
     ClassifiedPolygon,
+    NumpySegmentationMask,
     SegmentationInput,
     SegmentationSample,
-    NumpyImage,
-    NumpySegmentationMask
-    TorchImage,
-    TorchSegmentationMask,
 )
 
 
@@ -96,7 +94,9 @@ class YOLOSegmentationDataset(torch.utils.data.Dataset):
         sample = self.numpy_dataset[index]
 
         if self.transform:
-            transformed = self.transform(image=sample.image.array, mask=sample.mask.array)
+            transformed = self.transform(
+                image=sample.image.array, mask=sample.mask.array
+            )
             image = NumpyImage(transformed["image"])
             mask = NumpySegmentationMask(transformed["mask"])
         else:
@@ -104,4 +104,3 @@ class YOLOSegmentationDataset(torch.utils.data.Dataset):
             mask = sample.mask
 
         return SegmentationInput(input=image.to_torch(), target=mask.to_torch())
-

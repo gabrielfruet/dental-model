@@ -7,6 +7,9 @@ import torch
 from torch import nn
 from typing_extensions import Self
 
+from .protocol import AsTensors
+from .utils import dataclass_as_tensors, dataclass_tensors_to_device
+
 InputType = TypeVar("InputType")
 TargetType = TypeVar("TargetType")
 OutputType = TypeVar("OutputType")
@@ -17,14 +20,21 @@ LossType = TypeVar("LossType")
 class TypedTensor:
     tensor: torch.Tensor
 
-    def to(self, device: torch.device) -> Self:
-        return self.__class__(tensor=self.tensor.to(device))
+    def to(self: Self, device: torch.device) -> Self:
+        return dataclass_tensors_to_device(self, device)
+
+    def as_tensors(self) -> tuple[torch.Tensor, ...]:
+        return dataclass_as_tensors(self)
+
+
+SampleInputType = TypeVar("SampleInputType")
+SampleTargetType = TypeVar("SampleTargetType")
 
 
 @dataclass(frozen=True)
-class SampleData(Generic[InputType, TargetType]):
-    input: InputType
-    target: TargetType | None = None
+class SampleData(Generic[SampleInputType, SampleTargetType]):
+    input: SampleInputType
+    target: SampleTargetType
 
 
 @dataclass(frozen=True)
@@ -35,8 +45,18 @@ class SingleInput(Generic[InputType, TargetType]):
 
 SingleInputType = TypeVar("SingleInputType")
 SingleTargetType = TypeVar("SingleTargetType")
-BatchInputType = TypeVar("BatchInputType")
+BatchInputType = TypeVar("BatchInputType", bound=AsTensors)
 BatchTargetType = TypeVar("BatchTargetType")
+BatchOutputType = TypeVar("BatchOutputType", bound=AsTensors)
+
+
+@dataclass(frozen=True)
+class BatchInput(Generic[BatchInputType, BatchTargetType]):
+    input: BatchInputType
+    target: BatchTargetType
+
+    def to(self, device: torch.device) -> BatchInput[BatchInputType, BatchTargetType]:
+        raise NotImplementedError
 
 
 class CollateFunction(
@@ -44,22 +64,13 @@ class CollateFunction(
 ):
     def __call__(
         self, batch: list[SingleInput[SingleInputType, SingleTargetType]]
-    ) -> SampleData[BatchInputType, BatchTargetType]:
+    ) -> BatchInput[BatchInputType, BatchTargetType]:
         raise NotImplementedError
 
 
 @dataclass(frozen=True)
-class BatchInput(Generic[InputType, TargetType]):
-    input: InputType
-    target: TargetType | None = None
-
-    def to(self, device: torch.device) -> BatchInput[InputType, TargetType]:
-        raise NotImplementedError
-
-
-@dataclass(frozen=True)
-class BatchOutput(Generic[OutputType]):
-    output: OutputType
+class BatchOutput(Generic[BatchOutputType]):
+    output: BatchOutputType
 
 
 class Dataset(torch.utils.data.Dataset, Generic[InputType, TargetType]):
