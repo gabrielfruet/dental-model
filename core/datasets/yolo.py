@@ -12,6 +12,10 @@ from core.types.segmentation import (
     ClassifiedPolygon,
     SegmentationInput,
     SegmentationSample,
+    NumpyImage,
+    NumpySegmentationMask
+    TorchImage,
+    TorchSegmentationMask,
 )
 
 
@@ -37,11 +41,11 @@ class YOLOSegmentationDatasetNumpy:
         return len(self.notes["categories"])
 
     @staticmethod
-    def _load_image(image_path: Path) -> npt.NDArray[np.uint8]:
+    def _load_image(image_path: Path) -> NumpyImage:
         image = cv2.imread(str(image_path))
         if image is None:
             raise FileNotFoundError(f"Image not found: {image_path}")
-        return np.array(image, dtype=np.uint8)
+        return NumpyImage(np.array(image, dtype=np.uint8))
 
     @staticmethod
     def _parse_polygon_line(line: str) -> ClassifiedPolygon:
@@ -92,11 +96,12 @@ class YOLOSegmentationDataset(torch.utils.data.Dataset):
         sample = self.numpy_dataset[index]
 
         if self.transform:
-            transformed = self.transform(image=sample.image, mask=sample.mask)
-            image = transformed["image"]
-            mask = transformed["mask"]
+            transformed = self.transform(image=sample.image.array, mask=sample.mask.array)
+            image = NumpyImage(transformed["image"])
+            mask = NumpySegmentationMask(transformed["mask"])
         else:
             image = sample.image
             mask = sample.mask
 
-        return SegmentationInput.from_image_and_mask(image=image, mask=mask)
+        return SegmentationInput(input=image.to_torch(), target=mask.to_torch())
+

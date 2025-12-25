@@ -5,10 +5,20 @@ from typing import Generic, TypeVar
 
 import torch
 from torch import nn
+from typing_extensions import Self
 
 InputType = TypeVar("InputType")
 TargetType = TypeVar("TargetType")
 OutputType = TypeVar("OutputType")
+LossType = TypeVar("LossType")
+
+
+@dataclass(frozen=True)
+class TypedTensor:
+    tensor: torch.Tensor
+
+    def to(self, device: torch.device) -> Self:
+        return self.__class__(tensor=self.tensor.to(device))
 
 
 @dataclass(frozen=True)
@@ -52,6 +62,11 @@ class BatchOutput(Generic[OutputType]):
     output: OutputType
 
 
+class Dataset(torch.utils.data.Dataset, Generic[InputType, TargetType]):
+    def __getitem__(self, index: int) -> SingleInput[InputType, TargetType]:
+        raise NotImplementedError
+
+
 class Model(Generic[InputType, OutputType], nn.Module):
     def forward(self, input: InputType) -> OutputType:
         raise NotImplementedError
@@ -64,4 +79,9 @@ class ModelDecoder(Generic[OutputType, TargetType]):
 
 class ModelEncoder(Generic[TargetType, OutputType]):
     def __call__(self, tgt: TargetType) -> OutputType:
+        raise NotImplementedError
+
+
+class ModelLoss(Generic[OutputType, TargetType, LossType], nn.Module):
+    def forward(self, output: OutputType, target: TargetType) -> LossType:
         raise NotImplementedError

@@ -8,6 +8,10 @@ import numpy.typing as npt
 import torch
 from jaxtyping import Float, UInt8
 
+from core.types.model import BatchInput, SingleInput, TypedTensor
+
+from .image import BatchedTorchImage, NumpyImage, TorchImage
+
 
 @dataclass(frozen=True)
 class ClassifiedPolygon:
@@ -32,23 +36,44 @@ class ClassifiedPolygon:
 
 
 @dataclass(frozen=True)
+class NumpySegmentationMask:
+    array: Float[np.ndarray, "H W N"]
+
+    def to_torch(self) -> TorchSegmentationMask:
+        tensor_mask = torch.from_numpy(self.array).permute(2, 0, 1).float()
+        return TorchSegmentationMask(tensor=tensor_mask)
+
+
+@dataclass(frozen=True)
+class TorchSegmentationMask(TypedTensor):
+    tensor: Float[torch.Tensor, "H W N"]
+
+
+@dataclass(frozen=True)
+class BatchedTorchSegmentationMask(TypedTensor):
+    tensor: Float[torch.Tensor, "B N H W"]
+
+
+@dataclass(frozen=True)
 class SegmentationSample:
-    image: UInt8[np.ndarray, "H W 3"]
+    image: NumpyImage
     polygons: list[ClassifiedPolygon]
     num_classes: int
-    mask: Float[np.ndarray, "H W N"] = field(init=False, repr=False)
+    mask: NumpySegmentationMask = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        if self.image.ndim != 3 or self.image.shape[2] != 3:
-            raise ValueError("Image must be a HxWx3 array.")
-
-        if not np.issubdtype(self.image.dtype, np.uint8):
-            raise TypeError("Image array must be of uint8 type.")
+        if not isinstance(self.image, NumpyImage):
+            raise TypeError("Image must be an instance of NumpyImage.")
 
         if not isinstance(self.num_classes, int) or self.num_classes <= 0:
             raise ValueError("Number of classes must be a positive integer.")
 
-        object.__setattr__(self, "mask", self.rasterize(self.num_classes))
+        object.__setattr__(
+            self, "mask", NumpySegmentationMask(self.rasterize(self.num_classes))
+        )
+
+        if not isinstance(self.mask, NumpySegmentationMask):
+            raise TypeError("Mask must be an instance of NumpySegmentationMask.")
 
     def rasterize(
         self,
@@ -58,7 +83,7 @@ class SegmentationSample:
         Converts polygons to a dense mask numpy array of shape (H, W, C).
         This format is compatible with Albumentations.
         """
-        height, width = self.image.shape[:2]
+        height, width = self.image.array.shape[:2]
         mask = np.zeros((height, width, num_classes), dtype=np.float32)
 
         for classified_polygon in self.polygons:
@@ -79,26 +104,17 @@ class SegmentationSample:
 
 
 @dataclass(frozen=True)
-class SegmentationInput:
-    image: Float[torch.Tensor, "C H W"]
-    mask: Float[torch.Tensor, "N H W"]
-
-    @classmethod
-    def from_image_and_mask(
-        cls, image: UInt8[np.ndarray, "H W 3"], mask: Float[np.ndarray, "H W N"]
-    ) -> SegmentationInput:
-        image_tensor = torch.from_numpy(image).permute(2, 0, 1).float() / 255.0
-        mask_tensor = torch.from_numpy(mask).permute(2, 0, 1).float()
-        return cls(image=image_tensor, mask=mask_tensor)
+class SegmentationInput(SingleInput[TorchImage, TorchSegmentationMask]):
+    input: TorchImage
+    target: TorchSegmentationMask
 
 
 @dataclass(frozen=True)
-class SegmentationBatchedInput:
-    images: Float[torch.Tensor, "B C H W"]
-    masks: Float[torch.Tensor, "B N H W"]
-
-    @classmethod
-    def collate(cls, batch: list[SegmentationInput]) -> SegmentationBatchedInput:
-        images = torch.stack([item.image for item in batch], dim=0)
-        masks = torch.stack([item.mask for item in batch], dim=0)
-        return SegmentationBatchedInput(images=images, masks=masks)
+class SegmentationBatchedInput(
+    BatchInput[BatchedTorchImage, BatchedTorchSegmentationMask]
+):
+    def to(self, device: torch.device) -> SegmentationBatchedInput:
+        return SegmentationBatchedInput(
+            input=self.input.to(device),
+            target=self.target.to(device) if self.target is not None else None,
+        )
