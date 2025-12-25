@@ -1,4 +1,4 @@
-from dataclasses import _DataclassT, dataclass, fields, is_dataclass, replace
+from dataclasses import fields, is_dataclass, replace
 from typing import Any, TypeVar, cast
 
 import torch

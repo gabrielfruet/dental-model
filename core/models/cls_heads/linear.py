@@ -4,8 +4,10 @@ from torch import nn
 from core.types.classification import BatchedClassID, BatchedClassProbabilities
 from core.types.model import ModelDecoder, ModelEncoder
 
+from .base import ClassificationHead
 
-class LinearHead(nn.Module):
+
+class LinearHead(ClassificationHead):
     def __init__(self, input_dim: int, num_classes: int):
         super(LinearHead, self).__init__()
         self.linear = nn.Linear(input_dim, num_classes)
