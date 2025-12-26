@@ -8,7 +8,7 @@ import numpy as np
 from tqdm import tqdm
 
 from core.datasets.yolo import YOLOSegmentationDatasetNumpy
-from core.types.segmentation import ClassifiedPolygon
+from core.domain.segmentation import ClassifiedPolygon
 
 
 def get_roi_bbox(
