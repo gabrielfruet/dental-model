@@ -9,9 +9,17 @@ from core.domain.image import BatchedTorchImage, NumpyImage, TorchImage
 from core.types.model import BatchInput, SingleInput
 from core.types.tensor import SemanticTensor
 
-SingleClassID = Int[torch.Tensor, "1"]
-BatchedClassID = Int[torch.Tensor, "B"]
-BatchedClassProbabilities = Float[torch.Tensor, "B C"]
+
+class SingleClassID(SemanticTensor):
+    tensor: Int[torch.Tensor, "1"]
+
+
+class BatchedClassID(SemanticTensor):
+    tensor: Int[torch.Tensor, "B"]
+
+
+class BatchedClassLogits(SemanticTensor):
+    tensor: Float[torch.Tensor, "B C"]
 
 
 @dataclass(frozen=True)

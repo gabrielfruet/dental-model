@@ -22,8 +22,8 @@ def dataclass_as_tensors(obj: object) -> tuple[torch.Tensor, ...]:
         value = getattr(obj, field.name)
         if isinstance(value, torch.Tensor):
             tensors.append(value)
-        elif hasattr(value, "as_tensors") and callable(value.as_tensors):
-            tensors.extend(cast(tuple[torch.Tensor, ...], value.as_tensors()))
+        elif hasattr(value, "tensor") and isinstance(value.tensor, torch.Tensor):
+            tensors.append(value.tensor)
         else:
             raise TypeError(
                 f"Field '{field.name}' is of unsupported type '{type(value)}'. "

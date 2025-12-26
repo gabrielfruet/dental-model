@@ -21,8 +21,8 @@ class SemanticTensor:
         return type(self)(tensor=self.tensor.to(device))
 
     @classmethod
-    def from_tensors(cls, tensor: torch.Tensor) -> Self:
-        return cls(tensor=tensor)
+    def from_tensors(cls, *tensors: torch.Tensor) -> Self:
+        return cls(tensor=tensors[0])
 
     def as_tensors(self) -> tuple[torch.Tensor, ...]:
         return (self.tensor,)

@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 
-from core.domain.classification import BatchedClassID, BatchedClassProbabilities
+from core.domain.classification import BatchedClassID, BatchedClassLogits
 from core.types.model import ModelDecoder, ModelEncoder
 
 from .base import ClassificationHead
@@ -18,23 +18,25 @@ class LinearHead(ClassificationHead):
         return self.linear(x)
 
 
-class LinearHeadEncoder(ModelEncoder[BatchedClassID, BatchedClassProbabilities]):
+class LinearHeadEncoder(ModelEncoder[BatchedClassID, BatchedClassLogits]):
     def __init__(self, num_classes: int):
         super().__init__()
         self.num_classes = num_classes
 
-    def __call__(self, target: BatchedClassID) -> BatchedClassProbabilities:
-        one_hot = torch.zeros((target.size(0), self.num_classes), device=target.device)
-        one_hot.scatter_(1, target.unsqueeze(1), 1.0)
+    def __call__(self, target: BatchedClassID) -> BatchedClassLogits:
+        one_hot = torch.zeros(
+            (target.tensor.size(0), self.num_classes), device=target.tensor.device
+        )
+        one_hot.scatter_(1, target.tensor.unsqueeze(1), 1.0)
 
         assert one_hot.ndim == 2
         assert one_hot.shape[1] == self.num_classes
-        return one_hot
+        return BatchedClassLogits(one_hot)
 
 
-class LinearHeadDecoder(ModelDecoder[BatchedClassProbabilities, BatchedClassID]):
+class LinearHeadDecoder(ModelDecoder[BatchedClassLogits, BatchedClassID]):
     def __init__(self):
         super().__init__()
 
-    def __call__(self, output: BatchedClassProbabilities) -> BatchedClassID:
-        return output.argmax(dim=1)
+    def __call__(self, output: BatchedClassLogits) -> BatchedClassID:
+        return BatchedClassID(output.tensor.argmax(dim=1))
