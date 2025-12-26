@@ -22,6 +22,20 @@ class NumpyImage:
 class TorchImage(SemanticTensor):
     tensor: Float[torch.Tensor, "C H W"]
 
+    def __init__(self, tensor: torch.Tensor) -> None:
+        if tensor.ndim != 3:
+            raise ValueError(
+                f"Expected tensor to have 3 dimensions (C, H, W), but got {tensor.ndim} dimensions"
+            )
+        super().__init__(tensor=tensor)
+
 
 class BatchedTorchImage(SemanticTensor):
     tensor: Float[torch.Tensor, "B C H W"]
+
+    def __init__(self, tensor: torch.Tensor) -> None:
+        if tensor.ndim != 4:
+            raise ValueError(
+                f"Expected tensor to have 3 dimensions (C, H, W), but got {tensor.ndim} dimensions"
+            )
+        super().__init__(tensor=tensor)

@@ -12,6 +12,10 @@ class SemanticTensor:
 
     def __init__(self, tensor: torch.Tensor) -> None:
         self.tensor = tensor
+        if not isinstance(self.tensor, torch.Tensor):
+            raise TypeError(
+                f"Expected tensor to be a torch.Tensor, but got {type(self.tensor)}"
+            )
 
     def to(self: Self, device: torch.device) -> Self:
         return type(self)(tensor=self.tensor.to(device))
@@ -65,3 +69,6 @@ class SemanticTensorContainer:
 
     def as_tensors(self) -> tuple[torch.Tensor, ...]:
         return dataclass_as_tensors(self)
+
+    def to(self: Self, device: torch.device) -> Self:
+        return dataclass_tensors_to_device(self, device)

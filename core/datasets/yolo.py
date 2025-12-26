@@ -8,8 +8,8 @@ import numpy as np
 import numpy.typing as npt
 import torch
 
-from core.types.image import BatchedTorchImage, NumpyImage, TorchImage
-from core.types.segmentation import (
+from core.domain.image import BatchedTorchImage, NumpyImage, TorchImage
+from core.domain.segmentation import (
     ClassifiedPolygon,
     NumpySegmentationMask,
     SegmentationInput,

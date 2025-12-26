@@ -1,18 +1,20 @@
 import torch
 from torch import nn
 
-from core.types.classification import BatchedClassID, BatchedClassProbabilities
+from core.domain.classification import BatchedClassID, BatchedClassProbabilities
 from core.types.model import ModelDecoder, ModelEncoder
 
 from .base import ClassificationHead
 
 
 class LinearHead(ClassificationHead):
-    def __init__(self, input_dim: int, num_classes: int):
+    def __init__(self, input_dim: int, num_classes: int, layer_norm: bool = False):
         super(LinearHead, self).__init__()
         self.linear = nn.Linear(input_dim, num_classes)
+        self.layer_norm = nn.LayerNorm(input_dim) if layer_norm else nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.layer_norm(x)
         return self.linear(x)
 
 

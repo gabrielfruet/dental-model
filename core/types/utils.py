@@ -55,6 +55,8 @@ def dataclass_tensors_to_device(obj: T, device: torch.device) -> T:
         value = getattr(obj, field.name)
         if isinstance(value, torch.Tensor):
             field_values[field.name] = value.to(device)
+        elif hasattr(value, "to") and callable(value.to):
+            field_values[field.name] = value.to(device)
         else:
             field_values[field.name] = value
 

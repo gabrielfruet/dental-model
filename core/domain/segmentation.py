@@ -8,7 +8,7 @@ import numpy.typing as npt
 import torch
 from jaxtyping import Float, UInt8
 
-from core.types.image import BatchedTorchImage, NumpyImage, TorchImage
+from core.domain.image import BatchedTorchImage, NumpyImage, TorchImage
 from core.types.model import BatchInput, SingleInput
 from core.types.tensor import SemanticTensor
 

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Generic, TypeVar
+from typing import Generic, TypeVar, Union
 
 import torch
 from torch import nn
 
-from core.types.protocol import AsTensors
+from core.types.protocol import TensorFlattable
 
 InputType = TypeVar("InputType")
 TargetType = TypeVar("TargetType")
@@ -31,9 +31,9 @@ class SingleInput(Generic[InputType, TargetType]):
 
 SingleInputType = TypeVar("SingleInputType")
 SingleTargetType = TypeVar("SingleTargetType")
-BatchInputType = TypeVar("BatchInputType", bound=AsTensors)
+BatchInputType = TypeVar("BatchInputType", bound=TensorFlattable)
 BatchTargetType = TypeVar("BatchTargetType")
-BatchOutputType = TypeVar("BatchOutputType", bound=AsTensors)
+BatchOutputType = TypeVar("BatchOutputType", bound=TensorFlattable)
 
 
 @dataclass(frozen=True)
@@ -74,8 +74,8 @@ class ModelDecoder(Generic[OutputType, TargetType]):
         raise NotImplementedError
 
 
-class ModelEncoder(Generic[EncodedTargetType, OutputType]):
-    def __call__(self, tgt: EncodedTargetType) -> OutputType:
+class ModelEncoder(Generic[TargetType, EncodedTargetType]):
+    def __call__(self, tgt: TargetType) -> EncodedTargetType:
         raise NotImplementedError
 
 
