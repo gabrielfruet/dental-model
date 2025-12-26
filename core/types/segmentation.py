@@ -8,9 +8,9 @@ import numpy.typing as npt
 import torch
 from jaxtyping import Float, UInt8
 
-from core.types.model import BatchInput, SingleInput, TypedTensor
-
-from .image import BatchedTorchImage, NumpyImage, TorchImage
+from core.types.image import BatchedTorchImage, NumpyImage, TorchImage
+from core.types.model import BatchInput, SingleInput
+from core.types.tensor import SemanticTensor
 
 
 @dataclass(frozen=True)
@@ -44,13 +44,11 @@ class NumpySegmentationMask:
         return TorchSegmentationMask(tensor=tensor_mask)
 
 
-@dataclass(frozen=True)
-class TorchSegmentationMask(TypedTensor):
+class TorchSegmentationMask(SemanticTensor):
     tensor: Float[torch.Tensor, "H W N"]
 
 
-@dataclass(frozen=True)
-class BatchedTorchSegmentationMask(TypedTensor):
+class BatchedTorchSegmentationMask(SemanticTensor):
     tensor: Float[torch.Tensor, "B N H W"]
 
 

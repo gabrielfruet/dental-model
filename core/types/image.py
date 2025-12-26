@@ -6,7 +6,7 @@ import numpy as np
 import torch
 from jaxtyping import Float, UInt8
 
-from .model import TypedTensor
+from core.types.tensor import SemanticTensor
 
 
 @dataclass(frozen=True)
@@ -19,11 +19,9 @@ class NumpyImage:
         return TorchImage(tensor=tensor_image)
 
 
-@dataclass(frozen=True)
-class TorchImage(TypedTensor):
+class TorchImage(SemanticTensor):
     tensor: Float[torch.Tensor, "C H W"]
 
 
-@dataclass(frozen=True)
-class BatchedTorchImage(TypedTensor):
+class BatchedTorchImage(SemanticTensor):
     tensor: Float[torch.Tensor, "B C H W"]

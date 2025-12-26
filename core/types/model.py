@@ -5,28 +5,14 @@ from typing import Generic, TypeVar
 
 import torch
 from torch import nn
-from typing_extensions import Self
 
-from .protocol import AsTensors
-from .utils import dataclass_as_tensors, dataclass_tensors_to_device
+from core.types.protocol import AsTensors
 
 InputType = TypeVar("InputType")
 TargetType = TypeVar("TargetType")
 OutputType = TypeVar("OutputType")
+EncodedTargetType = TypeVar("EncodedTargetType")
 LossType = TypeVar("LossType")
-
-
-@dataclass(frozen=True)
-class TypedTensor:
-    tensor: torch.Tensor
-
-    def to(self: Self, device: torch.device) -> Self:
-        return dataclass_tensors_to_device(self, device)
-
-    def as_tensors(self) -> tuple[torch.Tensor, ...]:
-        return dataclass_as_tensors(self)
-
-
 SampleInputType = TypeVar("SampleInputType")
 SampleTargetType = TypeVar("SampleTargetType")
 
@@ -88,11 +74,11 @@ class ModelDecoder(Generic[OutputType, TargetType]):
         raise NotImplementedError
 
 
-class ModelEncoder(Generic[TargetType, OutputType]):
-    def __call__(self, tgt: TargetType) -> OutputType:
+class ModelEncoder(Generic[EncodedTargetType, OutputType]):
+    def __call__(self, tgt: EncodedTargetType) -> OutputType:
         raise NotImplementedError
 
 
-class ModelLoss(Generic[OutputType, TargetType, LossType], nn.Module):
-    def forward(self, output: OutputType, target: TargetType) -> LossType:
+class ModelLoss(Generic[OutputType, EncodedTargetType, LossType], nn.Module):
+    def forward(self, output: OutputType, target: EncodedTargetType) -> LossType:
         raise NotImplementedError

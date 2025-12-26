@@ -5,8 +5,9 @@ from dataclasses import dataclass
 import torch
 from jaxtyping import Float, Int
 
-from .image import BatchedTorchImage, NumpyImage, TorchImage
-from .model import BatchInput, SingleInput, TypedTensor
+from core.types.image import BatchedTorchImage, NumpyImage, TorchImage
+from core.types.model import BatchInput, SingleInput
+from core.types.tensor import SemanticTensor
 
 SingleClassID = Int[torch.Tensor, "1"]
 BatchedClassID = Int[torch.Tensor, "B"]
