@@ -32,6 +32,12 @@ class SemanticTensorContainer:
             typ = field.type
             value = getattr(self, name)
 
+            if not isinstance(typ, type):
+                raise TypeError(
+                    f"Field '{name}' has unsupported type '{typ}'. "
+                    "Expected a concrete type."
+                )
+
             if value is None:
                 raise ValueError(f"Missing value for field '{name}'")
 
