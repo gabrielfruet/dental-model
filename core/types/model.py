@@ -1,84 +1,52 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Generic, TypeVar, Union
 
+import attrs
 import torch
-from torch import nn
+from tensordict import TensorDict
+from torch import Tensor, nn
 
-from core.types.protocol import TensorFlattable
-
-InputType = TypeVar("InputType")
-TargetType = TypeVar("TargetType")
+InputType = TypeVar("InputType", bound=Union[TensorDict, Tensor])
 OutputType = TypeVar("OutputType")
+TargetType = TypeVar("TargetType")
+PredictionType = TypeVar("PredictionType")
 EncodedTargetType = TypeVar("EncodedTargetType")
-LossType = TypeVar("LossType")
-SampleInputType = TypeVar("SampleInputType")
-SampleTargetType = TypeVar("SampleTargetType")
 
 
-@dataclass(frozen=True)
-class SampleData(Generic[SampleInputType, SampleTargetType]):
-    input: SampleInputType
-    target: SampleTargetType
-
-
-@dataclass(frozen=True)
-class SingleInput(Generic[InputType, TargetType]):
-    input: InputType
+@attrs.define
+class TrainingSample(Generic[InputType, TargetType]):
+    x: InputType
     target: TargetType
 
 
-SingleInputType = TypeVar("SingleInputType")
-SingleTargetType = TypeVar("SingleTargetType")
-BatchInputType = TypeVar("BatchInputType", bound=TensorFlattable)
-BatchTargetType = TypeVar("BatchTargetType")
-BatchOutputType = TypeVar("BatchOutputType", bound=TensorFlattable)
-
-
-@dataclass(frozen=True)
-class BatchInput(Generic[BatchInputType, BatchTargetType]):
-    input: BatchInputType
-    target: BatchTargetType
-
-    def to(self, device: torch.device) -> BatchInput[BatchInputType, BatchTargetType]:
+class TargetEncoder(Generic[TargetType, OutputType]):
+    def __call__(self, target: TargetType) -> OutputType:
         raise NotImplementedError
 
 
-class CollateFunction(
-    Generic[SingleInputType, SingleTargetType, BatchInputType, BatchTargetType]
+class OutputDecoder(Generic[OutputType, PredictionType]):
+    def __call__(self, output: OutputType) -> PredictionType:
+        raise NotImplementedError
+
+
+class ModelLoss(nn.Module, Generic[OutputType, EncodedTargetType]):
+    def forward(self, output: OutputType, target: EncodedTargetType) -> Tensor:
+        raise NotImplementedError
+
+
+class BaseModule(
+    nn.Module,
+    Generic[InputType, OutputType, TargetType, EncodedTargetType, PredictionType],
 ):
-    def __call__(
-        self, batch: list[SingleInput[SingleInputType, SingleTargetType]]
-    ) -> BatchInput[BatchInputType, BatchTargetType]:
+    encoder: TargetEncoder[TargetType, EncodedTargetType]
+    decoder: OutputDecoder[OutputType, PredictionType]
+    loss: ModelLoss[OutputType, EncodedTargetType]
+
+    def forward(
+        self, x: InputType, target: TargetType | None, return_loss: bool
+    ) -> PredictionType | Tensor:
         raise NotImplementedError
 
-
-@dataclass(frozen=True)
-class BatchOutput(Generic[BatchOutputType]):
-    output: BatchOutputType
-
-
-class Dataset(torch.utils.data.Dataset, Generic[InputType, TargetType]):
-    def __getitem__(self, index: int) -> SingleInput[InputType, TargetType]:
-        raise NotImplementedError
-
-
-class Model(Generic[InputType, OutputType], nn.Module):
-    def forward(self, input: InputType) -> OutputType:
-        raise NotImplementedError
-
-
-class ModelDecoder(Generic[OutputType, TargetType]):
-    def __call__(self, output: OutputType) -> TargetType:
-        raise NotImplementedError
-
-
-class ModelEncoder(Generic[TargetType, EncodedTargetType]):
-    def __call__(self, tgt: TargetType) -> EncodedTargetType:
-        raise NotImplementedError
-
-
-class ModelLoss(Generic[OutputType, EncodedTargetType, LossType], nn.Module):
-    def forward(self, output: OutputType, target: EncodedTargetType) -> LossType:
+    def predict(self, x: InputType) -> PredictionType:
         raise NotImplementedError
