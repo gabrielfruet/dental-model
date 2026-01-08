@@ -1,20 +1,20 @@
 import json
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypedDict
 
 import albumentations as A
+import attrs
 import cv2
 import numpy as np
 import numpy.typing as npt
 import torch
 
-from core.domain.image import BatchedTorchImage, NumpyImage, TorchImage
-from core.domain.segmentation import (
-    ClassifiedPolygon,
-    NumpySegmentationMask,
-    SegmentationInput,
-    SegmentationSample,
-)
+from core.domain.segmentation import ClassifiedPolygon
+
+
+class SegmentationSample(TypedDict):
+    image: npt.NDArray[np.uint8]
+    polygons: list[ClassifiedPolygon]
 
 
 class YOLOSegmentationDatasetNumpy:
@@ -39,11 +39,11 @@ class YOLOSegmentationDatasetNumpy:
         return len(self.notes["categories"])
 
     @staticmethod
-    def _load_image(image_path: Path) -> NumpyImage:
+    def _load_image(image_path: Path) -> npt.NDArray[np.uint8]:
         image = cv2.imread(str(image_path))
         if image is None:
             raise FileNotFoundError(f"Image not found: {image_path}")
-        return NumpyImage(np.array(image, dtype=np.uint8))
+        return np.array(image, dtype=np.uint8)
 
     @staticmethod
     def _parse_polygon_line(line: str) -> ClassifiedPolygon:
@@ -68,39 +68,8 @@ class YOLOSegmentationDatasetNumpy:
         image = self._load_image(self.images_path_list[index])
         polygons = self._load_polygons(self.masks_path_list[index])
         return SegmentationSample(
-            image=image, polygons=polygons, num_classes=self.num_classes
+            {
+                "image": image,
+                "polygons": polygons,
+            }
         )
-
-
-class YOLOSegmentationDataset(torch.utils.data.Dataset):
-    def __init__(
-        self,
-        dataset_dir: Path,
-        image_size: tuple[int, int] = (640, 640),
-        transform: A.Compose | None = None,
-    ):
-        self.numpy_dataset = YOLOSegmentationDatasetNumpy(dataset_dir)
-        if transform is None:
-            self.transform = A.Compose(
-                [A.Resize(height=image_size[0], width=image_size[1])]
-            )
-        else:
-            self.transform = transform
-
-    def __len__(self) -> int:
-        return len(self.numpy_dataset)
-
-    def __getitem__(self, index: int) -> SegmentationInput:
-        sample = self.numpy_dataset[index]
-
-        if self.transform:
-            transformed = self.transform(
-                image=sample.image.array, mask=sample.mask.array
-            )
-            image = NumpyImage(transformed["image"])
-            mask = NumpySegmentationMask(transformed["mask"])
-        else:
-            image = sample.image
-            mask = sample.mask
-
-        return SegmentationInput(input=image.to_torch(), target=mask.to_torch())

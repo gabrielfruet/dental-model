@@ -1,26 +1,34 @@
-from typing import Generic, Protocol, TypedDict, TypeVar
+from typing import Mapping, Protocol, TypeVar, runtime_checkable
 
-from tensordict import TensorDictBase
-from torch import Tensor, nn
+from core.types.generics import InputType, OutputType
+from core.types.model import BaseModule
 
-T = TypeVar("T")
-
-
-class FeatureMap(TypedDict, Generic[T]):
-    levels: dict[T, Tensor]
+LevelType = TypeVar("LevelType")
 
 
-class BackboneBase(nn.Module, Generic[T]):
-    def forward(self, x: TensorDictBase | Tensor) -> FeatureMap[T]:
+class Backbone(BaseModule[InputType, OutputType]):
+    @property
+    def spatial_dims(self) -> tuple[int, ...] | None:
         raise NotImplementedError
 
 
-class FeatureProvider(BackboneBase[T]):
+@runtime_checkable
+class MultiLevelBackbone(Protocol[InputType, OutputType, LevelType]):
+    def extract_multi_level_features(
+        self, x: InputType
+    ) -> Mapping[LevelType, OutputType]:
+        raise NotImplementedError
+
+
+@runtime_checkable
+class FeatureProvider(Protocol[InputType, OutputType]):
     @property
-    def num_out_channels(self) -> int: ...
+    def num_out_channels(self) -> int:
+        raise NotImplementedError
 
     @property
-    def num_in_channels(self) -> int: ...
+    def num_in_channels(self) -> int:
+        raise NotImplementedError
 
-    def extract_canonical_features(self, x: TensorDictBase | Tensor) -> Tensor:
+    def extract_canonical_features(self, x: InputType) -> OutputType:
         raise NotImplementedError

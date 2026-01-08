@@ -4,31 +4,13 @@ from typing import Any, Mapping, Optional, Sequence, Union
 
 import torch
 import torch.nn.functional as F
+from torch import Tensor
 from torch.utils._pytree import tree_flatten
 from torchvision import tv_tensors
+from typing_extensions import Self
 
 
 class Label(tv_tensors.TVTensor):
-    """:class:`torch.Tensor` subclass for bounding boxes with shape ``[N, 4]``.
-
-    .. note::
-        There should be only one :class:`~torchvision.tv_tensors.BoundingBoxes`
-        instance per sample e.g. ``{"img": img, "bbox": BoundingBoxes(...)}``,
-        although one :class:`~torchvision.tv_tensors.BoundingBoxes` object can
-        contain multiple bounding boxes.
-
-    Args:
-        data: Any data that can be turned into a tensor with :func:`torch.as_tensor`.
-        format (BoundingBoxFormat, str): Format of the bounding box.
-        canvas_size (two-tuple of ints): Height and width of the corresponding image or video.
-        dtype (torch.dtype, optional): Desired data type of the bounding box. If omitted, will be inferred from
-            ``data``.
-        device (torch.device, optional): Desired device of the bounding box. If omitted and ``data`` is a
-            :class:`torch.Tensor`, the device is taken from it. Otherwise, the bounding box is constructed on the CPU.
-        requires_grad (bool, optional): Whether autograd should record operations on the bounding box. If omitted and
-            ``data`` is a :class:`torch.Tensor`, the value is taken from it. Otherwise, defaults to ``False``.
-    """
-
     num_classes: int
 
     @classmethod
@@ -37,7 +19,7 @@ class Label(tv_tensors.TVTensor):
         tensor: torch.Tensor,
         *,
         num_classes: int,
-    ) -> Label:  # type: ignore[override]
+    ) -> Label:
         labels = tensor.as_subclass(cls)
         labels.num_classes = num_classes
         return labels
@@ -64,10 +46,10 @@ class Label(tv_tensors.TVTensor):
         kwargs: Optional[Mapping[str, Any]] = None,
     ) -> Any:
         flat_params, _ = tree_flatten(args + (tuple(kwargs.values()) if kwargs else ()))  # type: ignore[operator]
-        first_label_from_args = next(x for x in flat_params if isinstance(x, Label))
+        first_label_from_args = next(x for x in flat_params if isinstance(x, cls))
         num_classes = first_label_from_args.num_classes
 
-        if isinstance(output, torch.Tensor) and not isinstance(output, Label):
+        if isinstance(output, torch.Tensor) and not isinstance(output, cls):
             output = cls._wrap(output, num_classes=num_classes)
         elif isinstance(output, (tuple, list)):
             output = type(output)(
@@ -82,30 +64,39 @@ class Label(tv_tensors.TVTensor):
         return self._make_repr(num_classes=self.num_classes)
 
 
-class ClassProbabilities(tv_tensors.TVTensor):
+class ClassLogits(tv_tensors.TVTensor):
+    num_classes: int
+
+    def to_class_probs(self) -> ClassProbabilities:
+        if self.num_classes == 2:
+            return binary_logits_to_probs(self)
+        else:
+            return multiclass_logits_to_probs(self)
+
     @classmethod
     def _wrap(
         cls,
         tensor: torch.Tensor,
-    ) -> ClassProbabilities:  # type: ignore[override]
+        *,
+        num_classes: int,
+    ) -> Self:
         labels = tensor.as_subclass(cls)
+        labels.num_classes = num_classes
         return labels
-
-    def to_label(self) -> Label:
-        return Label._wrap(self.argmax(dim=1), num_classes=self.size(-1))
 
     def __new__(
         cls,
         data: Any,
         *,
+        num_classes: int,
         dtype: Optional[torch.dtype] = None,
         device: Optional[Union[torch.device, str, int]] = None,
         requires_grad: Optional[bool] = None,
-    ) -> ClassProbabilities:
+    ) -> Self:
         tensor = cls._to_tensor(
             data, dtype=dtype, device=device, requires_grad=requires_grad
         )
-        return cls._wrap(tensor)
+        return cls._wrap(tensor, num_classes=num_classes)
 
     @classmethod
     def _wrap_output(
@@ -115,26 +106,80 @@ class ClassProbabilities(tv_tensors.TVTensor):
         kwargs: Optional[Mapping[str, Any]] = None,
     ) -> Any:
         flat_params, _ = tree_flatten(args + (tuple(kwargs.values()) if kwargs else ()))  # type: ignore[operator]
-        first_label_from_args = next(x for x in flat_params if isinstance(x, Label))
+        first_label_from_args = next(x for x in flat_params if isinstance(x, cls))
         num_classes = first_label_from_args.num_classes
 
-        if isinstance(output, torch.Tensor) and not isinstance(output, Label):
-            output = cls._wrap(output)
+        if isinstance(output, torch.Tensor) and not isinstance(output, cls):
+            output = cls._wrap(output, num_classes=num_classes)
         elif isinstance(output, (tuple, list)):
-            output = type(output)([cls._wrap(part) for part in output])
+            output = type(output)(
+                [cls._wrap(part, num_classes=num_classes) for part in output]
+            )
         return output
 
     def __repr__(self, *, tensor_contents: Any = None) -> str:  # type: ignore[override]
-        return self._make_repr()
-
-    @property
-    def num_classes(self) -> int:
-        return self.size(-1)
+        return self._make_repr(num_classes=self.num_classes)
 
 
-class ClassLogits(ClassProbabilities):
-    def to_class_probs(self) -> ClassProbabilities:
-        return ClassProbabilities._wrap(F.softmax(self, dim=-1))
+class ClassProbabilities(tv_tensors.TVTensor):
+    num_classes: int
+
+    def to_predicted_labels(self) -> tuple[Tensor, Label]:
+        if self.shape[-1] == 1 and self.num_classes == 2:
+            probs_n_cls = torch.cat((1 - self, self), dim=-1)
+        else:
+            probs_n_cls = self
+
+        probs, predicted = probs_n_cls.max(dim=-1)
+
+        return probs, Label._wrap(predicted, num_classes=self.num_classes)
+
+    @classmethod
+    def _wrap(
+        cls,
+        tensor: torch.Tensor,
+        *,
+        num_classes: int,
+    ) -> Self:
+        labels = tensor.as_subclass(cls)
+        labels.num_classes = num_classes
+        return labels
+
+    def __new__(
+        cls,
+        data: Any,
+        *,
+        num_classes: int,
+        dtype: Optional[torch.dtype] = None,
+        device: Optional[Union[torch.device, str, int]] = None,
+        requires_grad: Optional[bool] = None,
+    ) -> Self:
+        tensor = cls._to_tensor(
+            data, dtype=dtype, device=device, requires_grad=requires_grad
+        )
+        return cls._wrap(tensor, num_classes=num_classes)
+
+    @classmethod
+    def _wrap_output(
+        cls,
+        output: torch.Tensor | Sequence[torch.Tensor],
+        args: Sequence[Any] = (),
+        kwargs: Optional[Mapping[str, Any]] = None,
+    ) -> Any:
+        flat_params, _ = tree_flatten(args + (tuple(kwargs.values()) if kwargs else ()))  # type: ignore[operator]
+        first_label_from_args = next(x for x in flat_params if isinstance(x, cls))
+        num_classes = first_label_from_args.num_classes
+
+        if isinstance(output, torch.Tensor) and not isinstance(output, cls):
+            output = cls._wrap(output, num_classes=num_classes)
+        elif isinstance(output, (tuple, list)):
+            output = type(output)(
+                [cls._wrap(part, num_classes=num_classes) for part in output]
+            )
+        return output
+
+    def __repr__(self, *, tensor_contents: Any = None) -> str:  # type: ignore[override]
+        return self._make_repr(num_classes=self.num_classes)
 
 
 def label_to_class_probs(labels: Label) -> ClassProbabilities:
@@ -143,4 +188,23 @@ def label_to_class_probs(labels: Label) -> ClassProbabilities:
         (labels.size(0), labels.num_classes), device=labels.device, dtype=torch.float32
     )
     one_hot.scatter_(1, labels.unsqueeze(1), 1.0)
-    return ClassProbabilities._wrap(one_hot)
+    return ClassProbabilities._wrap(one_hot, num_classes=labels.num_classes)
+
+
+def binary_logits_to_probs(logits: ClassLogits) -> ClassProbabilities:
+    """Convert binary logits to class probabilities."""
+    if logits.num_classes != 2:
+        raise ValueError("logits.num_classes must be 2 for binary classification.")
+    probs = torch.sigmoid(logits.squeeze(-1))
+    probs = torch.stack([1 - probs, probs], dim=-1)
+    return ClassProbabilities._wrap(probs, num_classes=2)
+
+
+def multiclass_logits_to_probs(logits: ClassLogits) -> ClassProbabilities:
+    """Convert multiclass logits to class probabilities."""
+    if logits.num_classes <= 2:
+        raise ValueError(
+            "logits.num_classes must be greater than 2 for multiclass classification."
+        )
+    probs = F.softmax(logits, dim=-1)
+    return ClassProbabilities._wrap(probs, num_classes=logits.num_classes)

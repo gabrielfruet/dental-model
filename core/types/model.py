@@ -1,23 +1,16 @@
 from __future__ import annotations
 
-from typing import Generic, TypeVar, Union
+from typing import Generic, Literal, overload
 
-import attrs
-import torch
-from tensordict import TensorDict
 from torch import Tensor, nn
 
-InputType = TypeVar("InputType", bound=Union[TensorDict, Tensor])
-OutputType = TypeVar("OutputType")
-TargetType = TypeVar("TargetType")
-PredictionType = TypeVar("PredictionType")
-EncodedTargetType = TypeVar("EncodedTargetType")
-
-
-@attrs.define
-class TrainingSample(Generic[InputType, TargetType]):
-    x: InputType
-    target: TargetType
+from core.types.generics import (
+    EncodedTargetType,
+    InputType,
+    OutputType,
+    PredictionType,
+    TargetType,
+)
 
 
 class TargetEncoder(Generic[TargetType, OutputType]):
@@ -37,16 +30,31 @@ class ModelLoss(nn.Module, Generic[OutputType, EncodedTargetType]):
 
 class BaseModule(
     nn.Module,
+    Generic[InputType, OutputType],
+):
+    def forward(self, x: InputType) -> OutputType:
+        raise NotImplementedError
+
+
+class Model(
+    nn.Module,
     Generic[InputType, OutputType, TargetType, EncodedTargetType, PredictionType],
 ):
     encoder: TargetEncoder[TargetType, EncodedTargetType]
     decoder: OutputDecoder[OutputType, PredictionType]
     loss: ModelLoss[OutputType, EncodedTargetType]
 
-    def forward(
-        self, x: InputType, target: TargetType | None, return_loss: bool
-    ) -> PredictionType | Tensor:
+    def __call__(self, x: InputType, training: bool) -> OutputType:
+        return super().__call__(x, training)
+
+    def forward(self, x: InputType, training: bool) -> OutputType:
         raise NotImplementedError
 
+    def training_step(self, x: InputType, target: TargetType) -> Tensor:
+        output = self(x, training=True)
+        encoded_target = self.encoder(target)
+        loss = self.loss(output, encoded_target)
+        return loss
+
     def predict(self, x: InputType) -> PredictionType:
-        raise NotImplementedError
+        return self.decoder(self(x, training=False))
