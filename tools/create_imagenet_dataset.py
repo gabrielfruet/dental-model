@@ -86,17 +86,17 @@ def process_split(
     # Process images
     for i in tqdm(range(len(dataset))):
         sample = dataset[i]
-        img_h, img_w = sample.image.shape[:2]
+        img_h, img_w = sample["image"].shape[:2]
         original_filename = dataset.images_path_list[i].stem
 
-        for j, polygon in enumerate(sample.polygons):
+        for j, polygon in enumerate(sample["polygons"]):
             if polygon.class_id not in target_ids:
                 continue
 
             x1, y1, x2, y2 = get_roi_bbox(polygon, img_h, img_w, padding)
 
             # Crop image
-            crop = sample.image[y1:y2, x1:x2]
+            crop = sample["image"][y1:y2, x1:x2]
 
             if crop.size == 0:
                 continue

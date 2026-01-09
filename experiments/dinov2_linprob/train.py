@@ -1,15 +1,18 @@
+import datetime as dt
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import Any, Callable, Iterable, TypeVar, cast
 
 import click
 import cv2
 import numpy as np
 import rich
 import torch
+import torchvision.transforms.functional as TF
 from ignite.engine import Engine, Events
 from ignite.handlers import (
+    Checkpoint,
     CosineAnnealingScheduler,
-    LinearCyclicalScheduler,
+    ModelCheckpoint,
     TensorboardLogger,
     global_step_from_engine,
 )
@@ -17,22 +20,25 @@ from ignite.handlers.tensorboard_logger import OutputHandler
 from ignite.metrics import ClassificationReport, RunningAverage
 from torch import Tensor, nn
 from torch.optim.optimizer import Optimizer
+from torch.utils.data import DataLoader
 from torchvision import tv_tensors
+from torchvision.datasets import ImageFolder
 from torchvision.models import get_model
-from torchvision.models.feature_extraction import create_feature_extractor
+from torchvision.transforms import v2
 from typing_extensions import Self
 
 from core.datasets.wrappers.classification import (
     ImageClassificationSample,
-    TypedDatasetFolder,
+    TypedDatasetFolderWrapper,
 )
 from core.domain.classification import ClassLogits, Label
 from core.log import setup_logging
-from core.models.backbones import Backbone, FeatureProvider
+from core.models.backbones import Backbone
 from core.models.classification.linear import LinearClassificationModel, LinearHead
 from core.models.losses.classification import BCELoss
 from core.models.pool import GlobalAveragePool
-from core.types.data import ClassMapping, TrainingSample
+from core.tv_tensors.dispatchers import smart_stack
+from core.types.data import ClassMapping, DatasetSplit, TrainingSample
 from core.types.model import Model
 
 setup_logging(ignore_modules=["tqdm", "PIL", "torchvision", "ignite"])
@@ -51,7 +57,7 @@ class DINOv2FeatureAdapter(Backbone[Tensor, dict[str, Tensor]]):
 
     @property
     def spatial_dims(self) -> tuple[int, ...] | None:
-        return None
+        return (2,)
 
     @property
     def num_out_channels(self) -> int:
@@ -84,8 +90,8 @@ class TorchVisionBackboneAdapter(Backbone[Tensor, Tensor]):
         return self
 
     @property
-    def spatial_dims(self) -> tuple[int, ...]:
-        return (2, 3)
+    def spatial_dims(self) -> tuple[int, ...] | None:
+        return None
 
     @property
     def num_out_channels(self) -> int:
@@ -163,7 +169,10 @@ def tv_feature_extractor(name: str) -> TorchVisionBackboneAdapter:
 
 
 def collate_typed(batch: list[ImageClassificationSample]) -> TrainingSample:
-    return torch.stack(batch).to_training_sample()  # type: ignore
+    images = smart_stack([sample.images for sample in batch])
+    labels = smart_stack([sample.labels for sample in batch])
+
+    return TrainingSample(x=images, target=labels)
 
 
 def unfreeze_module_at(module: nn.Module) -> Callable:
@@ -223,6 +232,20 @@ def create_generic_evaluation_step(
     return _step
 
 
+def unnormalize_image(
+    image: tv_tensors.Image,
+    mean: list[float] | torch.Tensor | None,
+    std: list[float] | torch.Tensor | None,
+) -> tv_tensors.Image:
+    """Unnormalize a TV Tensor image given mean and std."""
+    mean = [0.0, 0.0, 0.0] if mean is None else mean
+    std = [1.0, 1.0, 1.0] if std is None else std
+    img = image * torch.tensor(std).view(3, 1, 1)
+    img = img + torch.tensor(mean).view(3, 1, 1)
+    img = img.clamp(0, 1)
+    return tv_tensors.Image(img)
+
+
 def create_classification_image_logger(
     model: LinearClassificationModel,
     device: torch.device,
@@ -231,6 +254,8 @@ def create_classification_image_logger(
     logger: TensorboardLogger,
     class_mapping: ClassMapping,
     max_images: int = 16,
+    mean: list[float] | torch.Tensor | None = None,
+    std: list[float] | torch.Tensor | None = None,
 ) -> Callable[[Engine], None]:
     def _log_images(
         engine: Engine,
@@ -239,7 +264,6 @@ def create_classification_image_logger(
         with torch.no_grad():
             images = cast(tv_tensors.Image, val_batch.x.to(device))
             labels = cast(Label, val_batch.target.to(device))
-            breakpoint()
             probs = model.predict(images)
             pred_probs, predicted = probs.to_predicted_labels()
 
@@ -250,13 +274,11 @@ def create_classification_image_logger(
 
         for i in range(num_samples):
             # 1. Denormalize
-            img = images[i].cpu()
-            img = img * torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
-            img = img + torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
-            img = img.clamp(0, 1)
+            img = tv_tensors.Image(images[i].cpu())
+            img = unnormalize_image(img, mean=mean, std=std)
 
-            # 2. Convert to numpy for drawing
-            img_np = (img.permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+            img_pil = TF.to_pil_image(img)
+            img_np = np.array(img_pil)
             img_np = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
 
             # 3. Prepare Text
@@ -291,17 +313,49 @@ def create_classification_image_logger(
             )
 
             # 5. Convert
-            vis_imgs.append(
-                torch.from_numpy(cv2.cvtColor(img_np, cv2.COLOR_BGR2RGB)).permute(
-                    2, 0, 1
-                )
-            )
+            vis_imgs.append(TF.to_tensor(cv2.cvtColor(img_np, cv2.COLOR_BGR2RGB)))
 
         if vis_imgs:
             grid = make_grid(vis_imgs, nrow=4)
             logger.add_image("val/predictions", grid, global_step=trainer.state.epoch)
 
     return _log_images
+
+
+def log_images_batches(
+    tb_logger: TensorboardLogger,
+    images: tv_tensors.Image,
+    tag: str,
+    global_step: int,
+    mean: list[float] | torch.Tensor | None = None,
+    std: list[float] | torch.Tensor | None = None,
+):
+    """Log a batch of images to TensorBoard, unnormalizing them if mean and std are provided."""
+
+    from torchvision.utils import make_grid
+
+    if images.ndim < 4:
+        raise ValueError("Images tensor must have at least 4 dimensions (B, C, H, W)")
+
+    vis_imgs = []
+    num_samples = images.size(0)
+
+    for i in range(num_samples):
+        # 1. Denormalize
+        img = tv_tensors.Image(images[i].cpu())
+        if mean is not None and std is not None:
+            img = unnormalize_image(img, mean=mean, std=std)
+
+        img_pil = TF.to_pil_image(img)
+        img_np = np.array(img_pil)
+        img_np = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
+
+        # 2. Convert
+        vis_imgs.append(TF.to_tensor(cv2.cvtColor(img_np, cv2.COLOR_BGR2RGB)))
+
+    if vis_imgs:
+        grid = make_grid(vis_imgs, nrow=4)
+        tb_logger.add_image(tag, grid, global_step=global_step)
 
 
 def create_steps_per_epoch_logger(
@@ -318,6 +372,128 @@ def create_steps_per_epoch_logger(
     return _log_steps
 
 
+def setup_tblogger(
+    trainer: Engine,
+    optimizer: Optimizer,
+    logdir: str,
+) -> TensorboardLogger:
+    logger = TensorboardLogger(
+        log_dir=logdir,
+    )
+
+    logger.attach(
+        trainer,
+        log_handler=OutputHandler(
+            tag="train",
+            output_transform=lambda loss: {"loss": loss},
+            global_step_transform=global_step_from_engine(trainer),
+        ),
+        event_name=Events.ITERATION_COMPLETED,
+    )
+    trainer.add_event_handler(
+        Events.ITERATION_COMPLETED, create_steps_per_epoch_logger(logger)
+    )
+
+    logger.attach(
+        trainer,
+        log_handler=OutputHandler(
+            tag="val",
+            metric_names="all",
+            global_step_transform=global_step_from_engine(trainer),
+        ),
+        event_name=Events.EPOCH_COMPLETED,
+    )
+
+    logger.attach_opt_params_handler(
+        trainer, event_name=Events.EPOCH_STARTED, optimizer=optimizer, param_name="lr"
+    )
+
+    return logger
+
+
+def load_checkpoint(
+    checkpoint_path: Path | None,
+    serializables: dict[str, Any],
+):
+    if checkpoint_path is None:
+        return
+
+    checkpoint = torch.load(checkpoint_path)
+
+    Checkpoint.load_objects(
+        to_load=serializables,
+        checkpoint=checkpoint,
+    )
+    rich.print(f"Loaded checkpoint from {checkpoint_path}")
+
+
+def setup_checkpointing(
+    trainer: Engine,
+    serializables: dict[str, Any],
+    dirname: str,
+    filename_prefix: str,
+    score_function: Callable[[Engine], float] | None = None,
+    n_saved: int = 3,
+    event: Any = Events.EPOCH_COMPLETED,
+):
+    checkpoint_handler = ModelCheckpoint(
+        dirname=dirname,
+        filename_prefix=filename_prefix,
+        n_saved=n_saved,
+        create_dir=True,
+        require_empty=False,
+        score_function=score_function,
+        global_step_transform=global_step_from_engine(trainer),
+    )
+
+    trainer.add_event_handler(
+        event,
+        checkpoint_handler,
+        serializables,
+    )
+
+
+def compute_image_seq_mean_std(
+    dataloader: Iterable[tv_tensors.Image],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Compute the mean and standard deviation of images in a dataloader.
+
+    Assume images are batched
+    Assume images are in (B, C, H, W) format
+    """
+    running_mean = torch.zeros(3)
+    running_m2 = torch.zeros(3)
+    total_n = 0
+
+    for images in dataloader:
+        batch_n = images.size(0) * images.size(2) * images.size(3)  # B * H * W
+        batch_pixels = images.permute(1, 0, 2, 3).reshape(3, -1)  # C x (B*H*W)
+
+        batch_mean = batch_pixels.mean(dim=1)
+        batch_m2 = ((batch_pixels - batch_mean[:, None]) ** 2).sum(dim=1)
+
+        if total_n == 0:
+            running_mean = batch_mean
+            running_m2 = batch_m2
+            total_n = batch_n
+        else:
+            total_n += batch_n
+            delta = batch_mean - running_mean
+
+            running_mean = running_mean + delta * (batch_n / total_n)
+            running_m2 = (
+                running_m2
+                + batch_m2
+                + (delta**2) * ((total_n - batch_n) * batch_n / total_n)
+            )
+
+    variance = running_m2 / (total_n - 1)
+    std = variance.sqrt()
+
+    return running_mean, std
+
+
 def flatten_metrics(
     metrics: dict[str, Any], parent_key: str = "", sep: str = "/"
 ) -> dict[str, Any]:
@@ -329,6 +505,74 @@ def flatten_metrics(
         else:
             items.append((new_key, v))
     return dict(items)
+
+
+def create_model(
+    backbone_name: str, class_mapping: ClassMapping, device: torch.device
+) -> LinearClassificationModel:
+    if backbone_name == "dinov2":
+        backbone = dinov2_backbone()
+    else:
+        backbone = tv_feature_extractor(backbone_name)
+
+    backbone.requires_grad_(False)
+
+    head = LinearHead(
+        input_dim=backbone.num_out_channels,
+        dropout=0.5,
+        num_classes=len(class_mapping),
+    )
+
+    if backbone.spatial_dims is None:
+        pooler = nn.Identity()
+    else:
+        pooler = GlobalAveragePool(dims=backbone.spatial_dims)
+
+    model = LinearClassificationModel(
+        backbone=backbone,
+        head=head,
+        num_classes=len(class_mapping),
+        pooler=pooler,
+        loss=BCELoss(),
+    )
+
+    model = model.to(device)
+
+    return model
+
+
+def get_data(
+    dataset_path: Path,
+    dataset_split: list[DatasetSplit],
+    preprocessing: Callable | None,
+    augmentations: Callable | None,
+) -> tuple[TypedDatasetFolderWrapper, ...]:
+    if not dataset_split:
+        raise ValueError("dataset_split must contain at least one split")
+
+    augmentations = augmentations or v2.Identity()
+    preprocessing = preprocessing or v2.Identity()
+
+    data_list = []
+
+    for split in dataset_split:
+        if split == DatasetSplit.TRAIN:
+            raw_ds = ImageFolder(
+                root=dataset_path / "train",
+                transform=v2.Compose([preprocessing, augmentations]),
+            )
+            data_list.append(TypedDatasetFolderWrapper(raw_ds))
+
+        elif split == DatasetSplit.VAL:
+            raw_ds = ImageFolder(
+                root=dataset_path / "val",
+                transform=v2.Compose([preprocessing]),
+            )
+            data_list.append(TypedDatasetFolderWrapper(raw_ds))
+        else:
+            raise ValueError(f"Unsupported dataset split: {split}")
+
+    return tuple(data_list)
 
 
 @click.command()
@@ -344,6 +588,12 @@ def flatten_metrics(
     type=torch.device,
 )
 @click.option(
+    "--ckpt-path",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Path to model checkpoint to load",
+)
+@click.option(
     "--unfreeze-backbone-epoch",
     default=None,
     type=int,
@@ -355,103 +605,89 @@ def train(
     batch_size: int,
     lr: float,
     device: torch.device,
+    ckpt_path: Path | None,
     unfreeze_backbone_epoch: int | None,
 ):
     rich.print("[bold green]Training started...[/bold green]")
-
-    from torch.utils.data import DataLoader
-    from torchvision import transforms
-    from torchvision.datasets import ImageFolder
+    logdir = f"checkpoints/dental_model/{dt.datetime.now():%Y%m%d_%H%M%S}"
 
     # 1. Setup Data
+    (train_ds_for_stats,) = get_data(
+        dataset_path=dataset_path,
+        dataset_split=[DatasetSplit.TRAIN],
+        preprocessing=v2.Compose([v2.Resize((224, 224)), v2.ToTensor()]),
+        augmentations=None,
+    )
+
+    train_dl_for_stats = DataLoader(
+        train_ds_for_stats,
+        batch_size=batch_size,
+        collate_fn=collate_typed,
+        shuffle=False,
+        num_workers=0,
+    )
+
+    mean, std = compute_image_seq_mean_std(
+        map(lambda sample: cast(tv_tensors.Image, sample.x), train_dl_for_stats)
+    )
+
+    rich.print(f"Computed Dataset Mean: {mean.tolist()}")
+    rich.print(f"Computed Dataset Std: {std.tolist()}")
+
     augmentations = [
-        transforms.RandomHorizontalFlip(p=0.5),
-        transforms.RandomRotation(degrees=15),
-        transforms.RandomGrayscale(p=0.3),
-        transforms.RandomAdjustSharpness(sharpness_factor=2, p=0.3),
+        v2.RandomHorizontalFlip(p=0.5),
+        v2.RandomRotation(degrees=15.0),
     ]
     data_transforms = [
-        transforms.Resize((224, 224)),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+        v2.Resize((224, 224)),
+        v2.ToTensor(),
+        v2.Normalize(mean=mean.tolist(), std=std.tolist()),
     ]
 
-    train_ds_raw = ImageFolder(
-        root=dataset_path / "train",
-        transform=transforms.Compose([*data_transforms, *augmentations]),
+    train_ds, val_ds = get_data(
+        dataset_path=dataset_path,
+        dataset_split=[DatasetSplit.TRAIN, DatasetSplit.VAL],
+        preprocessing=v2.Compose(data_transforms),
+        augmentations=v2.Compose(augmentations),
     )
-    val_ds_raw = ImageFolder(
-        root=dataset_path / "val", transform=transforms.Compose([*data_transforms])
-    )
-
-    train_ds = TypedDatasetFolder(train_ds_raw)
-    val_ds = TypedDatasetFolder(val_ds_raw)
 
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
         shuffle=True,
-        num_workers=4,
+        num_workers=0,
         collate_fn=collate_typed,
     )
     val_loader = DataLoader(
         val_ds,
         batch_size=batch_size,
         shuffle=False,
-        num_workers=4,
+        num_workers=0,
         collate_fn=collate_typed,
     )
 
-    rich.print(f"Classes: {train_ds_raw.classes}")
-    num_classes = len(train_ds_raw.classes)
-
-    backbone = tv_feature_extractor("resnet50")
-    backbone.requires_grad_(False)
-
-    head = LinearHead(
-        input_dim=backbone.num_out_channels,
-        dropout=0.5,
-        num_classes=num_classes,
-        layer_norm=True,
+    model = create_model(
+        backbone_name="dinov2",
+        class_mapping=train_ds.class_mapping,
+        device=device,
     )
 
-    # pooler = GlobalAveragePool(dims=backbone.spatial_dims)
-    pooler = nn.Identity()
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
 
-    model = LinearClassificationModel(
-        backbone=backbone,
-        head=head,
-        num_classes=num_classes,
-        pooler=pooler,
-        loss=BCELoss(),
-    )
+    trainer = Engine(create_generic_train_step(model, optimizer, device))
+    evaluator = Engine(create_generic_evaluation_step(model, device, compute_loss=True))
 
-    model = model.to(device)
+    logger = setup_tblogger(trainer, optimizer, logdir)
 
-    optimizer = torch.optim.Adam(model.head.parameters(), lr=lr)
+    fixed_train_batch = next(iter(train_loader))
 
-    # model: LinearClassificationModel = cast(
-    #     LinearClassificationModel, torch.compile(model)
-    # )
-
-    train_step = create_generic_train_step(model, optimizer, device)
-    val_step = create_generic_evaluation_step(model, device, compute_loss=True)
-
-    trainer = Engine(train_step)
-    evaluator = Engine(val_step)
-
-    logger = TensorboardLogger()
-    logger.attach(
-        trainer,
-        log_handler=OutputHandler(
-            tag="train",
-            output_transform=lambda loss: {"loss": loss},
-            global_step_transform=global_step_from_engine(trainer),
-        ),
-        event_name=Events.ITERATION_COMPLETED,
-    )
-    trainer.add_event_handler(
-        Events.ITERATION_COMPLETED, create_steps_per_epoch_logger(logger)
+    log_images_batches(
+        tb_logger=logger,
+        images=cast(tv_tensors.Image, fixed_train_batch.x),
+        tag="train/fixed_batch",
+        global_step=0,
+        mean=mean,
+        std=std,
     )
 
     # Fetch a fixed batch for visualization
@@ -467,31 +703,15 @@ def train(
             logger,
             class_mapping=train_ds.class_mapping,
             max_images=16,
+            mean=mean,
+            std=std,
         ),
-    )
-
-    logger.attach(
-        evaluator,
-        log_handler=OutputHandler(
-            tag="val",
-            metric_names="all",
-            global_step_transform=global_step_from_engine(trainer),
-        ),
-        event_name=Events.EPOCH_COMPLETED,
-    )
-
-    logger.attach_opt_params_handler(
-        trainer, event_name=Events.EPOCH_STARTED, optimizer=optimizer, param_name="lr"
     )
 
     scheduler = CosineAnnealingScheduler(
-        optimizer,
-        "lr",
-        start_value=lr,
-        end_value=1e-6,
-        cycle_size=epochs,
-        # warmup_duration=10,
+        optimizer, "lr", start_value=lr, end_value=1e-6, cycle_size=epochs
     )
+
     trainer.add_event_handler(Events.EPOCH_STARTED, scheduler)
 
     RunningAverage(output_transform=lambda x: x).attach(trainer, "loss")
@@ -510,25 +730,23 @@ def train(
     if unfreeze_backbone_epoch is not None:
         trainer.add_event_handler(
             Events.EPOCH_STARTED(once=unfreeze_backbone_epoch),
-            unfreeze_module_at(backbone),
+            unfreeze_module_at(model.backbone),
         )
-
-        @trainer.on(Events.EPOCH_STARTED(once=unfreeze_backbone_epoch + 1))
-        def log_model_summary(engine):
-            trainable_params = sum(
-                p.numel() for p in model.parameters() if p.requires_grad
-            )
-            total_params = sum(p.numel() for p in model.parameters())
-
-            print(f"Total Parameters: {total_params:,}")
-            print(f"Trainable Parameters: {trainable_params:,}")
 
     @trainer.on(Events.EPOCH_COMPLETED)
     def run_validation(engine: Engine):
         evaluator.run(val_loader)
+        engine.state.metrics = evaluator.state.metrics
 
         rich.print(
-            f"Epoch [{engine.state.epoch}/{epochs}] Train Loss: {engine.state.metrics['loss']:.4f}"
+            f"Epoch [{engine.state.epoch}/{epochs}] Train Loss: {engine.state.output:.4f} | Val Loss: {evaluator.state.metrics['loss']:.4f}"
+        )
+        assert engine.state.epoch_length is not None
+        assert engine.state.times is not None
+        assert "EPOCH_COMPLETED" in engine.state.times
+
+        rich.print(
+            f"Speed: {engine.state.epoch_length / engine.state.times['EPOCH_COMPLETED']:.2f} it/sec"
         )
 
         rich.print("Classification Report:")
@@ -540,6 +758,35 @@ def train(
             rich.print(
                 f" Class: {class_name:<10} | Precision: {precision:.4f} | Recall: {recall:.4f} | F1-Score: {f1_score:.4f}"
             )
+
+    persisted_by_checkpoint = {
+        "model": model,
+        "optimizer": optimizer,
+        "trainer": trainer,
+    }
+
+    load_checkpoint(
+        checkpoint_path=ckpt_path,
+        serializables=persisted_by_checkpoint,
+    )
+
+    setup_checkpointing(
+        trainer=trainer,
+        serializables=persisted_by_checkpoint,
+        dirname=logdir,
+        filename_prefix="state",
+        score_function=lambda eng: eng.state.metrics["macro avg"]["f1-score"],
+        n_saved=3,
+    )
+
+    # trainer.add_event_handler(
+    #     event_name=Events.EPOCH_COMPLETED(after=unfreeze_backbone_epoch or 0),
+    #     handler=EarlyStopping(
+    #         patience=20,
+    #         score_function=lambda eng: eng.state.metrics["macro avg"]["f1-score"],
+    #         trainer=trainer,
+    #     ),
+    # )
 
     @trainer.on(Events.EPOCH_STARTED)
     def log_lr(engine: Engine):
@@ -575,8 +822,8 @@ def train(
             img_np = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
 
             # 3. Prepare Text
-            gt_label = train_ds_raw.classes[labels[i].item()]
-            pred_label = train_ds_raw.classes[predicted[i].item()]
+            gt_label = train_ds.class_mapping.index_to_class[labels[i].item()]
+            pred_label = train_ds.class_mapping.index_to_class[predicted[i].item()]
             confidence = pred_probs[i].item()
 
             color = (0, 255, 0) if labels[i] == predicted[i] else (0, 0, 255)
@@ -620,10 +867,6 @@ def train(
         cv2.imshow("Validation Batch Grid", grid_np)
         cv2.waitKey(0)
         cv2.destroyAllWindows()
-
-    # Save model
-    torch.save(model.state_dict(), "dinov2_classifier.pth")
-    rich.print("Model saved to dinov2_classifier.pth")
 
 
 if __name__ == "__main__":

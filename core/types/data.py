@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+from enum import Enum
 from typing import Generic, TypeVar
 
 import attrs
 from torch.utils.data import Dataset
 
 from core.types.generics import InputType, TargetType
+
+
+class DatasetSplit(Enum):
+    TRAIN = "train"
+    VAL = "val"
+    TEST = "test"
 
 
 @attrs.define
@@ -18,6 +25,9 @@ class TrainingSample(Generic[InputType, TargetType]):
 class ClassMapping:
     class_to_index: dict[str, int]
     index_to_class: list[str]
+
+    def __len__(self) -> int:
+        return len(self.class_to_index)
 
     @property
     def num_classes(self) -> int:

@@ -5,7 +5,7 @@ from torch import Tensor, nn
 from torchvision.tv_tensors import Image
 
 from core.domain.classification import ClassLogits, ClassProbabilities, Label
-from core.models.backbones import FeatureProvider
+from core.models.backbones import FeatureExtractor
 from core.models.decoders import LambdaDecoder
 from core.models.encoders import IdentityEncoder
 from core.models.heads import BaseHeadModule
@@ -14,16 +14,13 @@ from core.types.model import Model
 
 
 class LinearHead(BaseHeadModule[Tensor, ClassLogits]):
-    def __init__(
-        self, input_dim: int, dropout: float, num_classes: int, layer_norm: bool
-    ):
+    def __init__(self, input_dim: int, dropout: float, num_classes: int):
         super().__init__()
         self.num_classes = num_classes
         output_channels = num_classes if num_classes > 2 else 1
 
         self.net = nn.Sequential(
             nn.Flatten(),
-            # nn.LayerNorm(input_dim) if layer_norm else nn.Identity(),
             nn.Dropout(dropout),
             nn.Linear(input_dim, output_channels),
         )
@@ -40,7 +37,7 @@ class LinearClassificationModel(
 ):
     def __init__(
         self,
-        backbone: FeatureProvider[Image, Tensor],
+        backbone: FeatureExtractor[Image, Tensor],
         head: BaseHeadModule[Tensor, ClassLogits],
         pooler: nn.Module,
         num_classes: int,

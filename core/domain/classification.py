@@ -9,6 +9,8 @@ from torch.utils._pytree import tree_flatten
 from torchvision import tv_tensors
 from typing_extensions import Self
 
+from core.tv_tensors.dispatchers import smart_stack, smart_stack_dispatcher
+
 
 class Label(tv_tensors.TVTensor):
     num_classes: int
@@ -208,3 +210,31 @@ def multiclass_logits_to_probs(logits: ClassLogits) -> ClassProbabilities:
         )
     probs = F.softmax(logits, dim=-1)
     return ClassProbabilities._wrap(probs, num_classes=logits.num_classes)
+
+
+@smart_stack_dispatcher.register(Label)
+def label_stack(elem_type: type, xs: tuple[Label], dim: int = 0) -> Label:
+    return Label._wrap(
+        torch.stack(xs, dim=dim),
+        num_classes=xs[0].num_classes,
+    )
+
+
+@smart_stack_dispatcher.register(ClassLogits)
+def class_logits_stack(
+    elem_type: type, xs: tuple[ClassLogits], dim: int = 0
+) -> ClassLogits:
+    return ClassLogits._wrap(
+        torch.stack(xs, dim=dim),
+        num_classes=xs[0].num_classes,
+    )
+
+
+@smart_stack_dispatcher.register(ClassProbabilities)
+def class_probabilities_stack(
+    elem_type: type, xs: tuple[ClassProbabilities], dim: int = 0
+) -> ClassProbabilities:
+    return ClassProbabilities._wrap(
+        torch.stack(xs, dim=dim),
+        num_classes=xs[0].num_classes,
+    )

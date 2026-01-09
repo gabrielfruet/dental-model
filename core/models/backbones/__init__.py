@@ -1,7 +1,7 @@
-from .base import Backbone, FeatureProvider, MultiLevelBackbone
+from .base import Backbone, FeatureExtractor, MultilevelFeatureExtractorProtocol
 
 __all__ = [
     "Backbone",
-    "MultiLevelBackbone",
-    "FeatureProvider",
+    "MultilevelFeatureExtractorProtocol",
+    "FeatureExtractor",
 ]
