@@ -1,40 +1,42 @@
 import torch
-from torch import Tensor, nn
-from torchvision import tv_tensors
+from jaxtyping import Float, Int
+from torch import Tensor, Type, nn
 from torchvision.ops import sigmoid_focal_loss
 
-from core.domain.classification import ClassLogits, Label
-from core.types.model import ModelLoss
-
-ClassificationLoss = ModelLoss[ClassLogits, Label]
+from core.types import TypedModule
 
 
-class CrossEntropyLoss(ClassificationLoss):
+class CrossEntropyLoss(TypedModule):
     def __init__(self):
         super().__init__()
         self.loss_fn = nn.CrossEntropyLoss()
 
-    def forward(self, output: ClassLogits, target: Label) -> Tensor:
+    def forward(
+        self, output: Float[Tensor, "B N"], target: Int[Tensor, "B"]
+    ) -> Float[Tensor, ""]:
         return self.loss_fn(output, target)
 
 
-class BCELoss(ClassificationLoss):
+class BCELoss(TypedModule):
     def __init__(self, pos_weight: float = 1.0):
         super().__init__()
         self.loss_fn = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos_weight))
 
-    def forward(self, output: ClassLogits, target: Label) -> Tensor:
+    def forward(
+        self, output: Float[Tensor, "B N"], target: Int[Tensor, "B"]
+    ) -> Float[Tensor, ""]:
         if output.size(-1) == 1:
-            output = ClassLogits._wrap(
-                output.squeeze(-1), num_classes=output.num_classes
-            )
+            output = output.squeeze(-1)
 
         return self.loss_fn(output, target.float())
 
 
-class BinaryFocalLoss(ClassificationLoss):
+class BinaryFocalLoss(TypedModule):
     def __init__(
-        self, alpha: float = 0.25, gamma: float = 2.0, pos_weight: float = 1.0
+        self,
+        alpha: float = 0.25,
+        gamma: float = 2.0,
+        pos_weight: float = 1.0,
     ):
         super().__init__()
         self.alpha = alpha
@@ -42,11 +44,11 @@ class BinaryFocalLoss(ClassificationLoss):
         self.pos_weight = torch.tensor(pos_weight)
         self.focal_loss = sigmoid_focal_loss
 
-    def forward(self, output: ClassLogits, target: Label) -> Tensor:
+    def forward(
+        self, output: Float[Tensor, "B N"], target: Int[Tensor, "B"]
+    ) -> Float[Tensor, ""]:
         if output.size(-1) == 1:
-            output = ClassLogits._wrap(
-                output.squeeze(-1), num_classes=output.num_classes
-            )
+            output = output.squeeze(-1)
 
         loss = self.focal_loss(
             inputs=output,

@@ -1,19 +1,16 @@
 from typing import Any
 
-import torch
+from jaxtyping import Float
 from torch import Tensor, nn
-from torchvision.tv_tensors import Image
 
-from core.domain.classification import ClassLogits, ClassProbabilities, Label
 from core.models.backbones import FeatureExtractor
 from core.models.decoders import LambdaDecoder
 from core.models.encoders import IdentityEncoder
-from core.models.heads import BaseHeadModule
-from core.models.losses.classification import ClassificationLoss
-from core.types.model import Model
+from core.ops.functional.classification import logits_to_class_probs
+from core.types import Model, TypedModule
 
 
-class LinearHead(BaseHeadModule[Tensor, ClassLogits]):
+class LinearHead(TypedModule):
     def __init__(self, input_dim: int, dropout: float, num_classes: int):
         super().__init__()
         self.num_classes = num_classes
@@ -25,36 +22,62 @@ class LinearHead(BaseHeadModule[Tensor, ClassLogits]):
             nn.Linear(input_dim, output_channels),
         )
 
-    def forward(self, x: Tensor) -> ClassLogits:
-        return ClassLogits._wrap(self.net(x), num_classes=self.num_classes)
+    def forward(self, x: Float[Tensor, "B C H W"]) -> Float[Tensor, "B N"]:
+        return self.net(x)
 
-    def __call__(self, x: Tensor) -> ClassLogits:
+    def __call__(self, x: Float[Tensor, "B C H W"]) -> Float[Tensor, "B N"]:
         return super().__call__(x)
 
 
 class LinearClassificationModel(
-    Model[Image, ClassLogits, Label, Label, ClassProbabilities]
+    Model[
+        Float[Tensor, "B C H W"],
+        Float[Tensor, "B N"],
+        Float[Tensor, "B"],
+        Float[Tensor, "B"],
+        Float[Tensor, "B N"],
+    ]
 ):
     def __init__(
         self,
-        backbone: FeatureExtractor[Image, Tensor],
-        head: BaseHeadModule[Tensor, ClassLogits],
+        backbone: nn.Module,
+        head: nn.Module,
         pooler: nn.Module,
         num_classes: int,
-        loss: ClassificationLoss,
+        loss: nn.Module,
     ):
         super().__init__()
+        if not isinstance(backbone, FeatureExtractor):
+            raise TypeError(
+                f"Backbone must be an instance of FeatureExtractor, got {type(backbone)}"
+            )
+
         self.backbone = backbone
         self.head = head
         self.pooler = pooler
-        self.encoder = IdentityEncoder[Label]()
-        self.decoder = LambdaDecoder[ClassLogits, ClassProbabilities](
-            decode_fn=lambda logits: logits.to_class_probs()
+        self.encoder = IdentityEncoder()
+        self.decoder = LambdaDecoder[Float[Tensor, "B N"], Float[Tensor, "B N"]](
+            decode_fn=lambda logits: logits_to_class_probs(
+                logits, num_classes=num_classes
+            )
         )
-        self.loss = loss
+        self.lossfn = loss
 
-    def forward(self, x: Image, training: bool = False) -> ClassLogits:
-        features: Tensor = self.backbone.extract_canonical_features(x)
+    def loss(
+        self, output: Float[Tensor, "B N"], target: Float[Tensor, "B"]
+    ) -> Float[Tensor, ""]:
+        return self.lossfn(output, target)
+
+    def encode(self, target: Float[Tensor, "B"]) -> Float[Tensor, "B"]:
+        return self.encoder(target)
+
+    def decode(self, output: Float[Tensor, "B N"]) -> Float[Tensor, "B N"]:
+        return self.decoder(output)
+
+    def forward(
+        self, x: Float[Tensor, "B C H W"], training: bool = False
+    ) -> Float[Tensor, "B N"]:
+        features = self.backbone.extract_canonical_features(x)
         feat = self.pooler(features)
         logits = self.head(feat)
 

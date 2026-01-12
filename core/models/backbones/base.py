@@ -1,54 +1,29 @@
-from typing import Mapping, Protocol, TypeVar, runtime_checkable
+from __future__ import annotations
 
-from torch import nn
-
-from core.types.generics import InputType, OutputType
-from core.types.model import BaseModule
+from typing import Protocol, Sequence, TypeVar, runtime_checkable
 
 LevelType = TypeVar("LevelType")
-
-
-class Backbone(BaseModule[InputType, OutputType]):
-    @property
-    def spatial_dims(self) -> tuple[int, ...] | None:
-        raise NotImplementedError
+T_in = TypeVar("T_in", contravariant=True)
+T_out = TypeVar("T_out", covariant=True)
 
 
 @runtime_checkable
-class _MultilevelFeatureExtractorProtocol(Protocol[InputType, OutputType, LevelType]):
-    def extract_multi_level_features(
-        self, x: InputType
-    ) -> Mapping[LevelType, OutputType]:
-        raise NotImplementedError
-
-
-class MultilevelFeatureExtractor(
-    nn.Module,
-    _MultilevelFeatureExtractorProtocol[InputType, OutputType, LevelType],
-):
-    pass
-
-
-T_in_contra = TypeVar("T_in_contra", contravariant=True)
-T_out_co = TypeVar("T_out_co", covariant=True)
+class Backbone(Protocol):
+    @property
+    def spatial_dims(self) -> tuple[int, ...] | None: ...
 
 
 @runtime_checkable
-class _FeatureExtractorProtocol(Protocol[T_in_contra, T_out_co]):
+class FeatureExtractor(Backbone, Protocol[T_in, T_out]):
     @property
-    def num_out_channels(self) -> int:
-        raise NotImplementedError
+    def num_in_channels(self) -> int: ...
 
     @property
-    def num_in_channels(self) -> int:
-        raise NotImplementedError
+    def num_out_channels(self) -> int: ...
 
-    def extract_canonical_features(self, x: T_in_contra) -> T_out_co:
-        raise NotImplementedError
+    def extract_canonical_features(self, x: T_in) -> T_out: ...
 
 
-class FeatureExtractor(
-    nn.Module,
-    _FeatureExtractorProtocol[T_in_contra, T_out_co],
-):
-    pass
+@runtime_checkable
+class MultilevelFeatureExtractor(FeatureExtractor[T_in, T_out], Protocol[T_in, T_out]):
+    def extract_multi_level_features(self, x: T_in) -> Sequence[T_out]: ...

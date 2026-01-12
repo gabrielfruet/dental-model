@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from typing import Generic, Literal, overload
 
+from jaxtyping import Float
 from torch import Tensor, nn
 
 from core.types.generics import (
@@ -28,33 +30,33 @@ class ModelLoss(nn.Module, Generic[OutputType, EncodedTargetType]):
         raise NotImplementedError
 
 
-class BaseModule(
-    nn.Module,
-    Generic[InputType, OutputType],
-):
-    def forward(self, x: InputType) -> OutputType:
-        raise NotImplementedError
-
-
 class Model(
     nn.Module,
+    ABC,
     Generic[InputType, OutputType, TargetType, EncodedTargetType, PredictionType],
 ):
-    encoder: TargetEncoder[TargetType, EncodedTargetType]
-    decoder: OutputDecoder[OutputType, PredictionType]
-    loss: ModelLoss[OutputType, EncodedTargetType]
+    @abstractmethod
+    def encode(self, target: TargetType) -> EncodedTargetType: ...
+
+    @abstractmethod
+    def decode(self, output: OutputType) -> PredictionType: ...
+
+    @abstractmethod
+    def loss(
+        self, output: OutputType, target: EncodedTargetType
+    ) -> Float[Tensor, ""]: ...
 
     def __call__(self, x: InputType, training: bool) -> OutputType:
         return super().__call__(x, training)
 
-    def forward(self, x: InputType, training: bool) -> OutputType:
-        raise NotImplementedError
+    @abstractmethod
+    def forward(self, x: InputType, training: bool) -> OutputType: ...
 
     def training_step(self, x: InputType, target: TargetType) -> Tensor:
         output = self(x, training=True)
-        encoded_target = self.encoder(target)
+        encoded_target = self.encode(target)
         loss = self.loss(output, encoded_target)
         return loss
 
     def predict(self, x: InputType) -> PredictionType:
-        return self.decoder(self(x, training=False))
+        return self.decode(self(x, training=False))

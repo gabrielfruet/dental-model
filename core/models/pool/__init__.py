@@ -1,9 +1,7 @@
 from torch import Tensor, nn
 
-from core.types.model import BaseModule
 
-
-class GlobalAveragePool(BaseModule):
+class GlobalAveragePool(nn.Module):
     """
     Global Average Pooling layer. Averages the input tensor over the specified dimensions.
 
