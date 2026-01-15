@@ -16,8 +16,8 @@ if DEBUG:
 
 
 # Define a true wrapper function instead of a partial
-def typechecker(obj):
-    return beartype(obj, conf=conf)
+typechecker = beartype(conf=conf)
+jaxtypedchecker = jaxtyped(typechecker=typechecker)
 
 
 class _TypeCheckedMeta(type):
@@ -30,7 +30,7 @@ class _TypeCheckedMeta(type):
     def __new__(cls, name, bases, dct):
         for attr_name, attr_value in dct.items():
             if callable(attr_value) and attr_name in cls.checked_methods:
-                wrapped_method = jaxtyped(typechecker=typechecker)(attr_value)
+                wrapped_method = jaxtypedchecker(attr_value)
 
                 dct[attr_name] = wrapped_method
 

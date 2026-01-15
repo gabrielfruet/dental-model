@@ -37,9 +37,12 @@ def create_classification_image_logger(
             images = val_batch.x.to(device)
             labels = val_batch.target.to(device)
             probs = model.predict(images)
-            pred_probs, predicted = class_probs_to_predicted_labels(
+            predicted_labels = class_probs_to_predicted_labels(
                 probs, num_classes=len(class_mapping)
             )
+
+            predicted = predicted_labels.predicted
+            pred_probs = predicted_labels.top_probs
 
         from torchvision.utils import make_grid
 

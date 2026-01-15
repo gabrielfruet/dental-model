@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Callable
 
 from jaxtyping import Float
 from torch import Tensor, nn
@@ -11,13 +11,21 @@ from core.types import Model, TypedModule
 
 
 class LinearHead(TypedModule):
-    def __init__(self, input_dim: int, dropout: float, num_classes: int):
+    def __init__(
+        self,
+        input_dim: int,
+        dropout: float,
+        num_classes: int,
+        norm_layer: Callable[[], nn.Module] | None = None,
+    ):
         super().__init__()
         self.num_classes = num_classes
+        self.norm_layer = norm_layer() if norm_layer is not None else nn.Identity()
         output_channels = num_classes if num_classes > 2 else 1
 
         self.net = nn.Sequential(
             nn.Flatten(),
+            self.norm_layer,
             nn.Dropout(dropout),
             nn.Linear(input_dim, output_channels),
         )

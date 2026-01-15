@@ -25,7 +25,7 @@ def create_generic_evaluation_step(
             if compute_loss:
                 encoded_target = model.encode(labels)
                 loss = model.loss(output, encoded_target)
-                result["loss"] = loss
+                result["loss"] = loss.item()
 
         return result
 

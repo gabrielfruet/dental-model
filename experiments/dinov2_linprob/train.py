@@ -1,29 +1,29 @@
 import datetime as dt
-import json
+import gc
+import os
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence, TypeVar, cast
+from typing import Any, Callable, cast
 
 import click
-import cv2
 import numpy as np
 import rich
 import torch
-import torchvision.transforms.functional as TF
 from ignite.engine import Engine, Events
 from ignite.handlers import (
-    Checkpoint,
     ConcatScheduler,
     CosineAnnealingScheduler,
-    ModelCheckpoint,
-    TensorboardLogger,
-    global_step_from_engine,
+    ParamScheduler,
+    ProgressBar,
 )
-from ignite.handlers.tensorboard_logger import OutputHandler
-from ignite.metrics import ClassificationReport, RunningAverage
+from ignite.metrics import (
+    ROC_AUC,
+    GpuInfo,
+    RunningAverage,
+)
 from jaxtyping import Float
+from sklearn.model_selection import KFold
 from torch import Tensor, nn
-from torch.optim.optimizer import Optimizer
-from torch.utils.data import DataLoader
+from torch.utils.data import ConcatDataset, DataLoader
 from torchvision import tv_tensors
 from torchvision.datasets import ImageFolder
 from torchvision.models import get_model
@@ -35,14 +35,19 @@ from core.datasets.wrappers.classification import (
     TypedDatasetFolderWrapper,
 )
 from core.engine import create_generic_evaluation_step, create_generic_train_step
-from core.log import setup_logging
+from core.handlers import setup_tblogger
+from core.handlers.checkpoint import checkpoint_saver, load_checkpoint
+from core.helpers.image import compute_running_image_seq_mean_std
+from core.log import EpochSummaryLogger, setup_logging
 from core.log.image import create_classification_image_logger, log_images_batches
-from core.log.module import model_summary, summarize_module_tree
+from core.log.module import model_summary
+from core.metrics import ClassificationReport
 from core.models.classification.linear import LinearClassificationModel, LinearHead
 from core.models.losses.classification import BCELoss
 from core.models.pool import GlobalAveragePool
 from core.ops.functional.classification import (
     logits_to_class_probs,
+    select_probs_by_labels,
 )
 from core.tv_tensors.dispatchers import smart_stack
 from core.types.data import ClassMapping, DatasetSplit, TrainingSample
@@ -170,13 +175,23 @@ def dinov2_backbone() -> DINOv2FeatureAdapter:
 def tv_feature_extractor(name: str) -> TorchVisionBackboneAdapter:
     model = get_model(name, pretrained=True)
 
+    output_dim = None
     if hasattr(model, "fc"):
         model.fc = nn.Identity()
         output_dim = cast(nn.Linear, model.fc).in_features
 
     if hasattr(model, "classifier"):
-        output_dim = 1024
         model.classifier = nn.Identity()
+        dummy_image = torch.randn(1, 3, 224, 224)
+        with torch.inference_mode():
+            dummy_output = model(dummy_image)
+
+        output_dim = dummy_output.shape[1]
+
+    if output_dim is None:
+        raise ValueError("Could not determine output dimension of the model")
+
+    rich.print(f"Loaded TV backbone '{name}' with output dim {output_dim}")
 
     return TorchVisionBackboneAdapter(tv_backbone=model, output_dim=output_dim)
 
@@ -196,132 +211,6 @@ def unfreeze_module_at(module: nn.Module) -> Callable:
     return _unfreeze
 
 
-def create_steps_per_epoch_logger(
-    logger: TensorboardLogger,
-    event: Events = Events.ITERATION_COMPLETED,
-) -> Callable[[Engine], None]:
-    def _log_steps(engine: Engine):
-        logger.add_scalar(
-            "epoch",
-            engine.state.epoch,
-            global_step=global_step_from_engine(engine)(engine, event),
-        )
-
-    return _log_steps
-
-
-def setup_tblogger(
-    trainer: Engine,
-    logdir: str,
-    optimizer: Optimizer,
-) -> TensorboardLogger:
-    logger = TensorboardLogger(
-        log_dir=logdir,
-    )
-
-    logger.attach(
-        trainer,
-        log_handler=OutputHandler(
-            tag="train",
-            output_transform=lambda loss: {"loss": loss},
-            global_step_transform=global_step_from_engine(trainer),
-        ),
-        event_name=Events.ITERATION_COMPLETED,
-    )
-    trainer.add_event_handler(
-        Events.ITERATION_COMPLETED, create_steps_per_epoch_logger(logger)
-    )
-
-    logger.attach_opt_params_handler(
-        trainer, event_name=Events.EPOCH_STARTED, optimizer=optimizer, param_name="lr"
-    )
-
-    return logger
-
-
-def load_checkpoint(
-    checkpoint_path: Path | None,
-    serializables: dict[str, Any],
-):
-    if checkpoint_path is None:
-        return
-
-    checkpoint = torch.load(checkpoint_path)
-
-    Checkpoint.load_objects(
-        to_load=serializables,
-        checkpoint=checkpoint,
-    )
-    rich.print(f"Loaded checkpoint from {checkpoint_path}")
-
-
-def setup_checkpointing(
-    trainer: Engine,
-    serializables: dict[str, Any],
-    dirname: str,
-    filename_prefix: str,
-    score_function: Callable[[Engine], float] | None = None,
-    n_saved: int = 3,
-    event: Any = Events.EPOCH_COMPLETED,
-):
-    checkpoint_handler = ModelCheckpoint(
-        dirname=dirname,
-        filename_prefix=filename_prefix,
-        n_saved=n_saved,
-        create_dir=True,
-        require_empty=False,
-        score_function=score_function,
-        global_step_transform=global_step_from_engine(trainer),
-    )
-
-    trainer.add_event_handler(
-        event,
-        checkpoint_handler,
-        serializables,
-    )
-
-
-def compute_image_seq_mean_std(
-    dataloader: Iterable[tv_tensors.Image],
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Compute the mean and standard deviation of images in a dataloader.
-
-    Assume images are batched
-    Assume images are in (B, C, H, W) format
-    """
-    running_mean = torch.zeros(3)
-    running_m2 = torch.zeros(3)
-    total_n = 0
-
-    for images in dataloader:
-        batch_n = images.size(0) * images.size(2) * images.size(3)  # B * H * W
-        batch_pixels = images.permute(1, 0, 2, 3).reshape(3, -1)  # C x (B*H*W)
-
-        batch_mean = batch_pixels.mean(dim=1)
-        batch_m2 = ((batch_pixels - batch_mean[:, None]) ** 2).sum(dim=1)
-
-        if total_n == 0:
-            running_mean = batch_mean
-            running_m2 = batch_m2
-            total_n = batch_n
-        else:
-            total_n += batch_n
-            delta = batch_mean - running_mean
-
-            running_mean = running_mean + delta * (batch_n / total_n)
-            running_m2 = (
-                running_m2
-                + batch_m2
-                + (delta**2) * ((total_n - batch_n) * batch_n / total_n)
-            )
-
-    variance = running_m2 / (total_n - 1)
-    std = variance.sqrt()
-
-    return running_mean, std
-
-
 def create_model(
     backbone_name: str,
     class_mapping: ClassMapping,
@@ -339,6 +228,7 @@ def create_model(
         input_dim=backbone.num_out_channels,
         dropout=dropout,
         num_classes=len(class_mapping),
+        norm_layer=lambda: nn.LayerNorm(backbone.num_out_channels),
     )
 
     if backbone.spatial_dims is None:
@@ -364,12 +254,14 @@ def get_data(
     dataset_split: list[DatasetSplit],
     preprocessing: Callable | None,
     augmentations: Callable | None,
+    test_time_augmentations: Callable | None = None,
 ) -> tuple[TypedDatasetFolderWrapper, ...]:
     if not dataset_split:
         raise ValueError("dataset_split must contain at least one split")
 
     augmentations = augmentations or v2.Identity()
     preprocessing = preprocessing or v2.Identity()
+    test_time_augmentations = test_time_augmentations or v2.Identity()
 
     data_list = []
 
@@ -384,13 +276,155 @@ def get_data(
         elif split == DatasetSplit.VAL:
             raw_ds = ImageFolder(
                 root=dataset_path / "val",
-                transform=v2.Compose([preprocessing]),
+                transform=v2.Compose([preprocessing, test_time_augmentations]),
             )
             data_list.append(TypedDatasetFolderWrapper(raw_ds))
         else:
             raise ValueError(f"Unsupported dataset split: {split}")
 
     return tuple(data_list)
+
+
+def get_scheduler(
+    optimizer: torch.optim.Optimizer,
+    lr: float,
+    epochs: int,
+    unfreeze_backbone_epoch: int | None,
+    unfreeze_scale: float = 0.111,
+) -> ParamScheduler:
+    if unfreeze_backbone_epoch is None:
+        scheduler = CosineAnnealingScheduler(
+            optimizer, "lr", start_value=lr, end_value=1e-6, cycle_size=epochs
+        )
+    else:
+        first_cycle_duration = unfreeze_backbone_epoch or 0
+        second_cycle_duration = max(epochs - first_cycle_duration, 1)
+
+        scheduler = ConcatScheduler(
+            [
+                CosineAnnealingScheduler(
+                    optimizer,
+                    "lr",
+                    start_value=lr,
+                    end_value=1e-6,
+                    cycle_size=first_cycle_duration,
+                ),
+                CosineAnnealingScheduler(
+                    optimizer,
+                    "lr",
+                    start_value=lr * unfreeze_scale,
+                    end_value=1e-6 * unfreeze_scale,
+                    cycle_size=second_cycle_duration,
+                ),
+            ],
+            durations=[first_cycle_duration],
+        )
+
+    return scheduler
+
+
+def configure_experiment(
+    trainer: Engine,
+    evaluator: Engine,
+    val_loader: DataLoader,
+    scheduler: ParamScheduler,
+):
+    trainer.add_event_handler(Events.EPOCH_STARTED, scheduler)
+
+    @trainer.on(Events.EPOCH_COMPLETED)
+    def run_validation(engine: Engine):
+        evaluator.run(val_loader)
+
+    GpuInfo().attach(trainer)
+    RunningAverage(output_transform=lambda x: x["loss"]).attach(trainer, "loss")
+    RunningAverage(output_transform=lambda x: x["loss"]).attach(evaluator, "loss")
+
+
+def setup_visual_logging(
+    trainer: Engine,
+    evaluator: Engine,
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    model: LinearClassificationModel,
+    device: torch.device,
+    logger: Any,
+    class_mapping: ClassMapping,
+    mean: Tensor,
+    std: Tensor,
+):
+    fixed_train_batch = next(iter(train_loader))
+
+    log_images_batches(
+        tb_logger=logger,
+        images=cast(tv_tensors.Image, fixed_train_batch.x),
+        tag="train/fixed_batch",
+        global_step=0,
+        mean=mean,
+        std=std,
+    )
+
+    fixed_val_batch = next(iter(val_loader))
+
+    evaluator.add_event_handler(
+        Events.EPOCH_COMPLETED,
+        create_classification_image_logger(
+            model,
+            device,
+            fixed_val_batch,
+            trainer,
+            logger,
+            class_mapping=class_mapping,
+            max_images=16,
+            mean=mean,
+            std=std,
+        ),
+    )
+
+
+def setup_metrics(evaluator: Engine, class_mapping: ClassMapping):
+    roc_auc = ROC_AUC(
+        output_transform=lambda x: (
+            select_probs_by_labels(
+                logits_to_class_probs(x["output"], num_classes=len(class_mapping)),
+                labels=x["target"],
+            ),
+            x["target"],
+        ),
+    )
+    classification_report = ClassificationReport(
+        output_transform=lambda x: (
+            logits_to_class_probs(x["output"], num_classes=len(class_mapping)),
+            x["target"],
+        ),
+        output_dict=True,
+        is_multilabel=False,
+        labels=class_mapping.index_to_class,
+    )
+
+    roc_auc.attach(evaluator, "roc_auc")
+    classification_report.attach(evaluator, "classification_report")
+
+
+def setup_backbone_unfreezing(
+    trainer: Engine,
+    model: LinearClassificationModel,
+    unfreeze_backbone_epoch: int | None,
+):
+    if unfreeze_backbone_epoch is not None:
+        trainer.add_event_handler(
+            Events.EPOCH_STARTED(once=unfreeze_backbone_epoch),
+            unfreeze_module_at(model.backbone),
+        )
+
+
+def setup_cli(trainer: Engine, evaluator: Engine, epochs: int):
+    ProgressBar(persist=True).attach(trainer, metric_names="all")
+    EpochSummaryLogger(epochs).attach(
+        evaluator,
+        metric_names="all",
+        exclude_metric_names=["classification_report"],
+        event_name=Events.EPOCH_COMPLETED,
+    )
 
 
 @click.command()
@@ -418,6 +452,12 @@ def get_data(
     type=int,
     help="Epoch to unfreeze the backbone",
 )
+@click.option(
+    "--num-workers",
+    default=os.cpu_count(),
+    type=int,
+    help="Number of workers for data loading",
+)
 def train(
     experiment_name: str,
     dataset_path: Path,
@@ -425,13 +465,12 @@ def train(
     batch_size: int,
     lr: float,
     device: torch.device,
+    num_workers: int,
     ckpt_path: Path | None,
     unfreeze_backbone_epoch: int | None,
 ):
     rich.print("[bold green]Training started...[/bold green]")
-    logdir = f"checkpoints/{experiment_name}/{dt.datetime.now():%Y%m%d_%H%M%S}"
 
-    # 1. Setup Data
     (train_ds_for_stats,) = get_data(
         dataset_path=dataset_path,
         dataset_split=[DatasetSplit.TRAIN],
@@ -447,8 +486,8 @@ def train(
         num_workers=0,
     )
 
-    mean, std = compute_image_seq_mean_std(
-        map(lambda sample: cast(tv_tensors.Image, sample.x), train_dl_for_stats)
+    mean, std = compute_running_image_seq_mean_std(
+        map(lambda sample: sample.x, train_dl_for_stats)
     )
 
     rich.print(f"Computed Dataset Mean: {mean.tolist()}")
@@ -463,276 +502,135 @@ def train(
         v2.ToTensor(),
         v2.Normalize(mean=mean.tolist(), std=std.tolist()),
     ]
-
-    train_ds, val_ds = get_data(
+    train_ds_orginal, val_ds_original = get_data(
         dataset_path=dataset_path,
         dataset_split=[DatasetSplit.TRAIN, DatasetSplit.VAL],
         preprocessing=v2.Compose(data_transforms),
         augmentations=v2.Compose(augmentations),
+        test_time_augmentations=v2.Compose(augmentations),
     )
 
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=0,
-        collate_fn=collate_typed,
-    )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=0,
-        collate_fn=collate_typed,
-    )
+    class_mapping = train_ds_orginal.class_mapping
 
-    model = create_model(
-        # backbone_name="resnet50",
-        backbone_name="convnext_base",
-        class_mapping=train_ds.class_mapping,
-        device=device,
-        dropout=0.0,
-    )
-    model_summary(model, maxdepth=1)
+    all_dataset = ConcatDataset([train_ds_orginal, val_ds_original])
+    base_logdir = f"checkpoints/{experiment_name}/{dt.datetime.now():%Y%m%d_%H%M%S}"
 
-    class_mapping = train_ds.class_mapping
+    kf = KFold(n_splits=5, shuffle=True, random_state=42)
+    for fold, (train_idx, val_idx) in enumerate(kf.split(np.arange(len(all_dataset)))):
+        rich.print(f"[bold blue]Starting Fold {fold + 1}[/bold blue]")
+        logdir = f"{base_logdir}/fold_{fold + 1}"
+        train_ds = torch.utils.data.Subset(all_dataset, train_idx.tolist())
+        val_ds = torch.utils.data.Subset(all_dataset, val_idx.tolist())
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=0.5)
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=batch_size,
+            shuffle=True,
+            num_workers=num_workers,
+            collate_fn=collate_typed,
+        )
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            collate_fn=collate_typed,
+        )
 
-    trainer = Engine(create_generic_train_step(model, optimizer, device))
-    evaluator = Engine(create_generic_evaluation_step(model, device, compute_loss=True))
+        model = create_model(
+            backbone_name="convnext_small",
+            class_mapping=class_mapping,
+            device=device,
+            dropout=0.4,
+        )
+        model_summary(model, maxdepth=2)
 
-    logger = setup_tblogger(trainer, logdir, optimizer)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.05)
+        scheduler = get_scheduler(
+            optimizer=optimizer,
+            lr=lr,
+            epochs=epochs,
+            unfreeze_backbone_epoch=unfreeze_backbone_epoch,
+        )
 
-    logger.writer.add_text(
-        "model_summary",
-        json.dumps(
-            summarize_module_tree(model, max_depth=4, include_buffers=False), indent=4
-        ),
-    )
+        trainer = Engine(create_generic_train_step(model, optimizer, device))
+        evaluator = Engine(
+            create_generic_evaluation_step(model, device, compute_loss=True)
+        )
+        configure_experiment(
+            trainer, evaluator, val_loader=val_loader, scheduler=scheduler
+        )
 
-    fixed_train_batch = next(iter(train_loader))
+        logger = setup_tblogger(
+            trainer,
+            evaluator,
+            logdir,
+            model,
+            optimizer,
+            scheduler,
+        )
 
-    log_images_batches(
-        tb_logger=logger,
-        images=cast(tv_tensors.Image, fixed_train_batch.x),
-        tag="train/fixed_batch",
-        global_step=0,
-        mean=mean,
-        std=std,
-    )
-
-    # Fetch a fixed batch for visualization
-    fixed_val_batch = next(iter(val_loader))
-
-    evaluator.add_event_handler(
-        Events.EPOCH_COMPLETED,
-        create_classification_image_logger(
+        setup_visual_logging(
+            trainer,
+            evaluator,
+            train_loader,
+            val_loader,
             model,
             device,
-            fixed_val_batch,
-            trainer,
             logger,
-            class_mapping=class_mapping,
-            max_images=16,
-            mean=mean,
-            std=std,
-        ),
-    )
-
-    logger.attach(
-        evaluator,
-        log_handler=OutputHandler(
-            tag="val",
-            metric_names="all",
-            global_step_transform=global_step_from_engine(trainer),
-        ),
-        event_name=Events.EPOCH_COMPLETED,
-    )
-
-    if unfreeze_backbone_epoch is None:
-        scheduler = CosineAnnealingScheduler(
-            optimizer, "lr", start_value=lr, end_value=1e-6, cycle_size=epochs
-        )
-    else:
-        first_cycle_duration = unfreeze_backbone_epoch or 0
-        second_cycle_duration = max(epochs - first_cycle_duration, 1)
-
-        scheduler = ConcatScheduler(
-            [
-                CosineAnnealingScheduler(
-                    optimizer,
-                    "lr",
-                    start_value=lr,
-                    end_value=1e-6,
-                    cycle_size=first_cycle_duration,
-                ),
-                CosineAnnealingScheduler(
-                    optimizer,
-                    "lr",
-                    start_value=lr / 1000,
-                    end_value=1e-10,
-                    cycle_size=second_cycle_duration,
-                ),
-            ],
-            durations=[first_cycle_duration],
+            class_mapping,
+            mean,
+            std,
         )
 
-    trainer.add_event_handler(Events.EPOCH_STARTED, scheduler)
+        setup_metrics(evaluator, class_mapping=class_mapping)
 
-    RunningAverage(output_transform=lambda x: x["loss"]).attach(trainer, "loss")
-    RunningAverage(output_transform=lambda x: x["loss"]).attach(evaluator, "loss")
-
-    ClassificationReport(
-        output_transform=lambda x: (
-            logits_to_class_probs(x["output"], num_classes=len(class_mapping)),
-            x["target"],
-        ),
-        output_dict=True,
-        is_multilabel=False,
-        labels=class_mapping.index_to_class,
-    ).attach(evaluator, "cr")
-
-    if unfreeze_backbone_epoch is not None:
-        trainer.add_event_handler(
-            Events.EPOCH_STARTED(once=unfreeze_backbone_epoch),
-            unfreeze_module_at(model.backbone),
+        setup_backbone_unfreezing(
+            trainer,
+            model,
+            unfreeze_backbone_epoch=unfreeze_backbone_epoch,
         )
 
-    @trainer.on(Events.EPOCH_COMPLETED)
-    def run_validation(engine: Engine):
-        evaluator.run(val_loader)
-        engine.state.metrics = evaluator.state.metrics
+        persisted_by_checkpoint = {
+            "model": model,
+            "optimizer": optimizer,
+            "trainer": trainer,
+        }
 
-        rich.print(
-            f"Epoch [{engine.state.epoch}/{epochs}] Train Loss: {engine.state.output['loss']:.4f} | Val Loss: {evaluator.state.metrics['loss']:.4f}"
-        )
-        assert engine.state.epoch_length is not None
-        assert engine.state.times is not None
-        assert "EPOCH_COMPLETED" in engine.state.times
-
-        rich.print(
-            f"Speed: {engine.state.epoch_length / engine.state.times['EPOCH_COMPLETED']:.2f} it/sec"
+        load_checkpoint(
+            checkpoint_path=ckpt_path,
+            serializables=persisted_by_checkpoint,
         )
 
-        rich.print("Classification Report:")
-        cr_dict = evaluator.state.metrics["cr"]
-        for class_name, metrics in cr_dict.items():
-            precision = metrics["precision"]
-            recall = metrics["recall"]
-            f1_score = metrics["f1-score"]
-            rich.print(
-                f" Class: {class_name:<10} | Precision: {precision:.4f} | Recall: {recall:.4f} | F1-Score: {f1_score:.4f}"
-            )
+        checkpoint_saver(
+            engine=evaluator,
+            serializables=persisted_by_checkpoint,
+            dirname=logdir,
+            filename_prefix="state",
+            score_function=lambda eng: eng.state.metrics["macro avg"]["f1-score"],
+            n_saved=3,
+        )
 
-    persisted_by_checkpoint = {
-        "model": model,
-        "optimizer": optimizer,
-        "trainer": trainer,
-    }
+        setup_cli(trainer, evaluator, epochs=epochs)
 
-    load_checkpoint(
-        checkpoint_path=ckpt_path,
-        serializables=persisted_by_checkpoint,
-    )
+        trainer.run(train_loader, max_epochs=epochs)
 
-    setup_checkpointing(
-        trainer=trainer,
-        serializables=persisted_by_checkpoint,
-        dirname=logdir,
-        filename_prefix="state",
-        score_function=lambda eng: eng.state.metrics["macro avg"]["f1-score"],
-        n_saved=3,
-    )
+        model.to("cpu")
 
-    # trainer.add_event_handler(
-    #     event_name=Events.EPOCH_COMPLETED(after=unfreeze_backbone_epoch or 0),
-    #     handler=EarlyStopping(
-    #         patience=20,
-    #         score_function=lambda eng: eng.state.metrics["macro avg"]["f1-score"],
-    #         trainer=trainer,
-    #     ),
-    # )
+        del (
+            model,
+            optimizer,
+            trainer,
+            evaluator,
+            logger,
+            scheduler,
+            train_loader,
+            val_loader,
+        )
 
-    @trainer.on(Events.EPOCH_STARTED)
-    def log_lr(engine: Engine):
-        lr = optimizer.param_groups[0]["lr"]
-        rich.print(f"Epoch {engine.state.epoch} starting with learning rate: {lr:.6f}")
-
-    trainer.run(train_loader, max_epochs=epochs)
-
-    # show some predictions and their gt
-    from torchvision.utils import make_grid
-
-    model.eval()
-    with torch.no_grad():
-        batch = next(iter(val_loader))
-        images = batch.x.to(device)
-        labels = batch.target.to(device)
-
-        probs = model.predict(images)
-        pred_probs, predicted = probs.max(1)
-
-        vis_imgs = []
-        num_samples = min(16, images.size(0))  # Show up to 16 images
-
-        for i in range(num_samples):
-            # 1. Denormalize
-            img = images[i].cpu()
-            img = img * torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
-            img = img + torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
-            img = img.clamp(0, 1)
-
-            # 2. Convert to numpy for drawing
-            img_np = (img.permute(1, 2, 0).numpy() * 255).astype(np.uint8)
-            img_np = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
-
-            # 3. Prepare Text
-            gt_label = class_mapping.index_to_class[labels[i].item()]
-            pred_label = class_mapping.index_to_class[int(predicted[i].item())]
-            confidence = pred_probs[i].item()
-
-            color = (0, 255, 0) if labels[i] == predicted[i] else (0, 0, 255)
-            font = cv2.FONT_HERSHEY_DUPLEX
-
-            # 4. Draw Header Box & Text
-            cv2.rectangle(img_np, (0, 0), (img_np.shape[1], 45), (30, 30, 30), -1)
-            cv2.putText(
-                img_np,
-                f"Pred: {pred_label} ({confidence:.1%})",
-                (5, 20),
-                font,
-                0.5,
-                color,
-                1,
-                cv2.LINE_AA,
-            )
-            cv2.putText(
-                img_np,
-                f"GT:   {gt_label}",
-                (5, 40),
-                font,
-                0.5,
-                (200, 200, 200),
-                1,
-                cv2.LINE_AA,
-            )
-
-            # 5. Convert back to tensor for make_grid
-            vis_imgs.append(
-                torch.from_numpy(cv2.cvtColor(img_np, cv2.COLOR_BGR2RGB)).permute(
-                    2, 0, 1
-                )
-            )
-
-        # 6. Create Grid
-        grid = make_grid(vis_imgs, nrow=4, padding=4, pad_value=255)
-        grid_np = grid.permute(1, 2, 0).numpy()
-        grid_np = cv2.cvtColor(grid_np, cv2.COLOR_RGB2BGR)
-
-        cv2.imshow("Validation Batch Grid", grid_np)
-        cv2.waitKey(0)
-        cv2.destroyAllWindows()
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.ipc_collect()
 
 
 if __name__ == "__main__":
