@@ -31,7 +31,7 @@ class BCELoss(TypedModule):
         return self.loss_fn(output, target.float())
 
 
-class BinaryFocalLoss(TypedModule):
+class SigmoidFocalLoss(TypedModule):
     def __init__(
         self,
         alpha: float = 0.25,

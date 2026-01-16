@@ -9,9 +9,26 @@ from ignite.engine import Engine, Events
 from ignite.handlers import Checkpoint, ModelCheckpoint, global_step_from_engine
 
 
+class ExperimentMetadata:
+    """Helper to allow Ignite to save/load raw data (lists, ints, strings)"""
+
+    def __init__(self, **kwargs):
+        self.data = kwargs
+
+    def state_dict(self):
+        return self.data
+
+    def load_state_dict(self, state_dict):
+        self.data.update(state_dict)
+
+    def __getitem__(self, key):
+        return self.data[key]
+
+
 def load_checkpoint(
     checkpoint_path: Path | None,
     serializables: dict[str, Any],
+    strict: bool = True,
 ):
     if checkpoint_path is None:
         return
@@ -21,6 +38,7 @@ def load_checkpoint(
     Checkpoint.load_objects(
         to_load=serializables,
         checkpoint=checkpoint,
+        strict=strict,
     )
     rich.print(f"Loaded checkpoint from {checkpoint_path}")
 

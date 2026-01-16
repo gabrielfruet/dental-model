@@ -85,8 +85,8 @@ def logits_to_class_probs(
 
 @typechecker
 class PredictedLabels(NamedTuple):
-    top_probs: Float[Tensor, "batch"]
-    predicted: Int[Tensor, "123"]
+    predicted_probs: Float[Tensor, "batch"]
+    predicted_cls_id: Int[Tensor, "123"]
 
 
 @typechecker
@@ -108,4 +108,4 @@ def class_probs_to_predicted_labels(
         probs_n_cls = probs
 
     top_probs, predicted = probs_n_cls.max(dim=-1)
-    return PredictedLabels(top_probs=top_probs, predicted=predicted)
+    return PredictedLabels(predicted_probs=top_probs, predicted_cls_id=predicted)

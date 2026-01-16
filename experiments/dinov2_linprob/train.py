@@ -2,7 +2,7 @@ import datetime as dt
 import gc
 import os
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import Any, Callable, cast, dataclass_transform
 
 import click
 import numpy as np
@@ -36,14 +36,18 @@ from core.datasets.wrappers.classification import (
 )
 from core.engine import create_generic_evaluation_step, create_generic_train_step
 from core.handlers import setup_tblogger
-from core.handlers.checkpoint import checkpoint_saver, load_checkpoint
+from core.handlers.checkpoint import (
+    ExperimentMetadata,
+    checkpoint_saver,
+    load_checkpoint,
+)
 from core.helpers.image import compute_running_image_seq_mean_std
 from core.log import EpochSummaryLogger, setup_logging
 from core.log.image import create_classification_image_logger, log_images_batches
 from core.log.module import model_summary
 from core.metrics import ClassificationReport
 from core.models.classification.linear import LinearClassificationModel, LinearHead
-from core.models.losses.classification import BCELoss
+from core.models.losses.classification import BCELoss, SigmoidFocalLoss
 from core.models.pool import GlobalAveragePool
 from core.ops.functional.classification import (
     logits_to_class_probs,
@@ -213,7 +217,7 @@ def unfreeze_module_at(module: nn.Module) -> Callable:
 
 def create_model(
     backbone_name: str,
-    class_mapping: ClassMapping,
+    num_classes: int,
     device: torch.device,
     dropout: float,
 ) -> LinearClassificationModel:
@@ -227,7 +231,7 @@ def create_model(
     head = LinearHead(
         input_dim=backbone.num_out_channels,
         dropout=dropout,
-        num_classes=len(class_mapping),
+        num_classes=num_classes,
         norm_layer=lambda: nn.LayerNorm(backbone.num_out_channels),
     )
 
@@ -240,8 +244,8 @@ def create_model(
         backbone=backbone,
         head=head,
         pooler=pooler,
-        loss=BCELoss(),
-        num_classes=len(class_mapping),
+        loss=SigmoidFocalLoss(),
+        num_classes=num_classes,
     )
 
     model = model.to(device)
@@ -417,6 +421,16 @@ def setup_backbone_unfreezing(
         )
 
 
+def get_preprocessing_pipeline(mean: list[float], std: list[float]) -> v2.Compose:
+    return v2.Compose(
+        [
+            v2.Resize((224, 224)),
+            v2.ToTensor(),
+            v2.Normalize(mean=mean, std=std),
+        ]
+    )
+
+
 def setup_cli(trainer: Engine, evaluator: Engine, epochs: int):
     ProgressBar(persist=True).attach(trainer, metric_names="all")
     EpochSummaryLogger(epochs).attach(
@@ -497,30 +511,39 @@ def train(
         v2.RandomHorizontalFlip(p=0.5),
         v2.RandomRotation(degrees=15.0),
     ]
-    data_transforms = [
-        v2.Resize((224, 224)),
-        v2.ToTensor(),
-        v2.Normalize(mean=mean.tolist(), std=std.tolist()),
-    ]
-    train_ds_orginal, val_ds_original = get_data(
-        dataset_path=dataset_path,
-        dataset_split=[DatasetSplit.TRAIN, DatasetSplit.VAL],
-        preprocessing=v2.Compose(data_transforms),
-        augmentations=v2.Compose(augmentations),
-        test_time_augmentations=v2.Compose(augmentations),
+    data_transforms = get_preprocessing_pipeline(mean=mean.tolist(), std=std.tolist())
+    class_mapping = train_ds_for_stats.class_mapping
+
+    train_ds_original_view = ConcatDataset(
+        get_data(
+            dataset_path=dataset_path,
+            dataset_split=[DatasetSplit.TRAIN, DatasetSplit.VAL],
+            preprocessing=data_transforms,
+            augmentations=v2.Compose(augmentations),
+            test_time_augmentations=v2.Compose(augmentations),
+        )
     )
 
-    class_mapping = train_ds_orginal.class_mapping
+    val_ds_original_view = ConcatDataset(
+        get_data(
+            dataset_path=dataset_path,
+            dataset_split=[DatasetSplit.TRAIN, DatasetSplit.VAL],
+            preprocessing=data_transforms,
+            augmentations=None,
+            test_time_augmentations=None,
+        )
+    )
 
-    all_dataset = ConcatDataset([train_ds_orginal, val_ds_original])
     base_logdir = f"checkpoints/{experiment_name}/{dt.datetime.now():%Y%m%d_%H%M%S}"
 
     kf = KFold(n_splits=5, shuffle=True, random_state=42)
-    for fold, (train_idx, val_idx) in enumerate(kf.split(np.arange(len(all_dataset)))):
+    for fold, (train_idx, val_idx) in enumerate(
+        kf.split(np.arange(len(train_ds_original_view)))
+    ):
         rich.print(f"[bold blue]Starting Fold {fold + 1}[/bold blue]")
         logdir = f"{base_logdir}/fold_{fold + 1}"
-        train_ds = torch.utils.data.Subset(all_dataset, train_idx.tolist())
-        val_ds = torch.utils.data.Subset(all_dataset, val_idx.tolist())
+        train_ds = torch.utils.data.Subset(train_ds_original_view, train_idx.tolist())
+        val_ds = torch.utils.data.Subset(val_ds_original_view, val_idx.tolist())
 
         train_loader = DataLoader(
             train_ds,
@@ -539,7 +562,7 @@ def train(
 
         model = create_model(
             backbone_name="convnext_small",
-            class_mapping=class_mapping,
+            num_classes=len(class_mapping),
             device=device,
             dropout=0.4,
         )
@@ -595,6 +618,12 @@ def train(
             "model": model,
             "optimizer": optimizer,
             "trainer": trainer,
+            "metadata": ExperimentMetadata(
+                mean=mean.tolist(),
+                std=std.tolist(),
+                train_indices=train_idx.tolist(),
+                val_indices=val_idx.tolist(),
+            ),
         }
 
         load_checkpoint(

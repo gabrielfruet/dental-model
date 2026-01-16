@@ -41,8 +41,8 @@ def create_classification_image_logger(
                 probs, num_classes=len(class_mapping)
             )
 
-            predicted = predicted_labels.predicted
-            pred_probs = predicted_labels.top_probs
+            predicted = predicted_labels.predicted_cls_id
+            pred_probs = predicted_labels.predicted_probs
 
         from torchvision.utils import make_grid
 
