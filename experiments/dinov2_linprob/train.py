@@ -425,7 +425,8 @@ def get_preprocessing_pipeline(mean: list[float], std: list[float]) -> v2.Compos
     return v2.Compose(
         [
             v2.Resize((224, 224)),
-            v2.ToTensor(),
+            v2.ToImage(),
+            v2.ToDtype(torch.float32, scale=True),
             v2.Normalize(mean=mean, std=std),
         ]
     )
@@ -488,7 +489,15 @@ def train(
     (train_ds_for_stats,) = get_data(
         dataset_path=dataset_path,
         dataset_split=[DatasetSplit.TRAIN],
-        preprocessing=v2.Compose([v2.Resize((224, 224)), v2.ToTensor()]),
+        preprocessing=v2.Compose(
+            [
+                v2.Resize(
+                    (224, 224),
+                ),
+                v2.ToImage(),
+                v2.ToDtype(torch.float32, scale=True),
+            ]
+        ),
         augmentations=None,
     )
 

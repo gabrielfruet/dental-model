@@ -40,7 +40,6 @@ def load_checkpoint(
         checkpoint=checkpoint,
         strict=strict,
     )
-    rich.print(f"Loaded checkpoint from {checkpoint_path}")
 
 
 def checkpoint_saver(
